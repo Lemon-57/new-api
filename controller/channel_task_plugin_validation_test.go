@@ -120,11 +120,14 @@ export function parseTaskResult() { return {}; }
 }
 
 func TestValidateChannelRequestPlugins(t *testing.T) {
+	setupTaskPluginControllerTest(t)
 	plugin, err := jsplugin.DefaultRegistry.Register(`export const meta = {apiVersion: 1, key: "rp-channel", name: "Request only", version: "1.0.0", author: {name: "Test"}};
 export function ingress() { return {action: "continue"}; }`, jsplugin.Options{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"rp_known","name":"Known","plugin":"rp-channel","config":{"apiKey":"sk-moderation"}}]`}))
+	const instances = `[{"id":"rp_known","name":"Known","plugin":"rp-channel","config":{"apiKey":"sk-moderation"}}]`
+	require.NoError(t, model.DB.Create(&model.Option{Key: request_plugin_setting.InstancesOption, Value: instances}).Error)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
 	t.Cleanup(func() {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
 	})

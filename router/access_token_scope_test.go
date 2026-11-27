@@ -201,4 +201,7 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 		_, listed := service.AccessTokenVerificationScope(scope)
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
 	}
+	patScope, listed := service.AccessTokenVerificationScope(service.VerificationScopePromptAuditInput)
+	assert.True(t, listed)
+	assert.Empty(t, patScope, "full prompt disclosure must never issue a proof to a personal access token")
 }

@@ -4,21 +4,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -655,6 +661,165 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 func TestAcceptedSubmitStreamNeverRetries(t *testing.T) {
 	c := taskSubmissionTestContext()
 	assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "task_accepted", Source: "system"}, decideTaskRetry(c, &dto.TaskError{StatusCode: 502, LocalError: true, NoRetry: true}, 3))
+}
+
+func TestVideoRemixAuthorizesInheritedModelBeforeContentAudit(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	database, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{},
+		&model.Option{}, &model.SystemTask{}, &model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.PromptGuardJob{})
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousOptions, previousRedis, previousMemory := common.OptionMap, common.RedisEnabled, common.MemoryCacheEnabled
+	previousMaster := common.IsMasterNode
+	previousBatch, previousConsume, previousExport := common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
+	t.Setenv("LOG_SQL_DSN", "")
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.IsMasterNode = previousMaster
+		common.OptionMap, common.RedisEnabled, common.MemoryCacheEnabled = previousOptions, previousRedis, previousMemory
+		common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = previousBatch, previousConsume, previousExport
+	})
+	model.DB = database
+	common.SetDatabaseTypes(dialect, dialect)
+	common.IsMasterNode = false
+	require.NoError(t, model.InitLogDB())
+	common.OptionMap = make(map[string]string)
+	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled = false, false, false, true, false
+	previousUsableGroups := setting.UserUsableGroups2JSONString()
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Automatic","default":"Default","vip":"VIP"}`))
+	t.Cleanup(func() { require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsableGroups)) })
+	enableModerationRiskControlFixture(t)
+	service.InitHttpClient()
+	const prompt = "Extend the toy train video"
+	var moderationCalls, guardCalls, dispatched atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		assert.NoError(t, err)
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/v1/moderations":
+			moderationCalls.Add(1)
+			assert.Contains(t, string(body), prompt)
+			_, _ = io.WriteString(writer, `{"results":[{"category_scores":{"violence":0.1}}]}`)
+		case "/v1/chat/completions":
+			guardCalls.Add(1)
+			assert.Contains(t, string(body), prompt)
+			_, _ = io.WriteString(writer, `{"model":"guard-fixture","choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`)
+		case "/v1/videos/vendor-original/remix":
+			dispatched.Add(1)
+			assert.JSONEq(t, `{"prompt":"`+prompt+`","model":"sora-2"}`, string(body))
+			_, _ = io.WriteString(writer, `{"id":"vendor-remix","status":"queued","model":"sora-2"}`)
+		default:
+			t.Errorf("unexpected local fixture path: %s", request.URL.Path)
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queue := service.ModerationQueueStatuses()["records"]
+			return queue.Active+queue.Pending == 0
+		}, 4*time.Second, 10*time.Millisecond)
+		require.NoError(t, database.Where(&model.Option{Key: model.SitePromptGuardOption}).Delete(&model.Option{}).Error)
+		version, err := model.ReadRequestPluginConfigVersion(context.Background())
+		require.NoError(t, err)
+		_, err = model.SaveRequestPluginConfig(context.Background(), version, string(previousInstances))
+		require.NoError(t, err)
+	})
+	version, err := model.ReadRequestPluginConfigVersion(t.Context())
+	require.NoError(t, err)
+	version, err = model.SaveRequestPluginConfig(t.Context(), version, fmt.Sprintf(`[{
+		"id":"remix-content","name":"Remix audit","plugin":"content-moderation","enabled":true,"global":false,
+		"config":{"url":%q,"auditRetryCount":0,"auditAutoBanEnabled":false,"auditEmailOnHit":false}
+	}]`, upstream.URL+"/v1/moderations"))
+	require.NoError(t, err)
+	_, err = model.SaveSitePromptGuard(t.Context(), version, model.SitePromptGuardPolicy{Groups: []string{"default"},
+		Config: []byte(fmt.Sprintf(`{"promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"fixture","url":%q}]}`, upstream.URL+"/v1/chat/completions"))})
+	require.NoError(t, err)
+	const balance = 20000000
+	user := model.User{Username: "remix-owner", AffCode: "remixowner", Status: common.UserStatusEnabled, Role: common.RoleAdminUser,
+		Quota: balance, Group: "default", Setting: `{"billing_preference":"wallet_only"}`}
+	require.NoError(t, database.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "fixtureremixkey", Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, RemainQuota: balance, ModelLimitsEnabled: true, ModelLimits: "sora-2"}
+	require.NoError(t, database.Create(&token).Error)
+	channel := model.Channel{Name: "Original video channel", Type: constant.ChannelTypeSora, Key: "fixture-upstream", Status: common.ChannelStatusEnabled,
+		BaseURL: common.GetPointer(upstream.URL), Group: "default", Models: "sora-2,sora-2-pro", Setting: common.GetPointer(`{"request_plugins":["remix-content"]}`)}
+	require.NoError(t, database.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(nil))
+	for _, origin := range []model.Task{
+		{TaskID: "vid-own", UserId: user.Id, Properties: model.Properties{OriginModelName: "sora-2", UpstreamModelName: "sora-2-pro"}},
+		{TaskID: "vid-legacy", UserId: user.Id, Properties: model.Properties{UpstreamModelName: "sora-2"}},
+		{TaskID: "vid-pro", UserId: user.Id, Properties: model.Properties{OriginModelName: "sora-2-pro"}},
+		{TaskID: "vid-foreign", UserId: user.Id + 1, Properties: model.Properties{OriginModelName: "sora-2"}},
+		{TaskID: "vid-unknown-model", UserId: user.Id},
+	} {
+		origin.ChannelId, origin.Group, origin.Platform, origin.Status = channel.Id, "default", "sora", model.TaskStatusSuccess
+		origin.PrivateData.UpstreamTaskID = "vendor-original"
+		require.NoError(t, database.Create(&origin).Error)
+	}
+	routes := gin.New()
+	routes.Use(middleware.RequestId(), middleware.BodyStorageCleanup())
+	routes.POST("/v1/videos/:video_id/remix", middleware.TokenAuth(), middleware.Distribute(), RelayTask)
+	for _, scenario := range []struct {
+		name, origin, bodyFields, code, group, autoGroups string
+		status, pin                                       int
+	}{
+		{name: "owned model", origin: "vid-own", status: http.StatusOK},
+		{name: "legacy model with explicit origin pin", origin: "vid-legacy", status: http.StatusOK, pin: channel.Id},
+		{name: "resolved auto group is audited", origin: "vid-own", status: http.StatusOK, group: "auto", autoGroups: `["default"]`},
+		{name: "no authorized auto group on the origin channel", origin: "vid-own", status: http.StatusForbidden, code: "access_denied", group: "auto", autoGroups: `["vip"]`},
+		{name: "origin channel is not in the requested fixed group", origin: "vid-own", status: http.StatusForbidden, code: "access_denied", group: "vip"},
+		{name: "inherited model denied even with allowed body model", origin: "vid-pro", bodyFields: `,"model":"sora-2"`, status: http.StatusForbidden, code: "access_denied"},
+		{name: "pinned channel does not bypass inherited model access", origin: "vid-pro", status: http.StatusForbidden, code: "access_denied", pin: channel.Id},
+		{name: "unauthorized model declaration", origin: "vid-own", bodyFields: `,"M\u006fdel":"sora-2-pro"`, status: http.StatusForbidden, code: "access_denied"},
+		{name: "missing origin", origin: "vid-missing", status: http.StatusBadRequest, code: "task_not_exist"},
+		{name: "foreign origin", origin: "vid-foreign", status: http.StatusBadRequest, code: "task_not_exist"},
+		{name: "unknown inherited model", origin: "vid-unknown-model", status: http.StatusForbidden, code: "access_denied"},
+		{name: "pin cannot replace the origin channel", origin: "vid-own", status: http.StatusBadRequest, code: "origin_task_channel_mismatch", pin: channel.Id + 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			require.NoError(t, database.Model(&token).Updates(map[string]any{"group": scenario.group, "auto_groups": scenario.autoGroups}).Error)
+			var before, after model.User
+			require.NoError(t, database.First(&before, user.Id).Error)
+			var beforeToken, afterToken model.Token
+			require.NoError(t, database.First(&beforeToken, token.Id).Error)
+			beforeModeration, beforeGuard, beforeDispatch := moderationCalls.Load(), guardCalls.Load(), dispatched.Load()
+			body := `{"prompt":"` + prompt + `"` + scenario.bodyFields + `}`
+			request := httptest.NewRequest(http.MethodPost, "/v1/videos/"+scenario.origin+"/remix", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			bearer := "sk-" + token.Key
+			if scenario.pin != 0 {
+				bearer += fmt.Sprintf("-%d", scenario.pin)
+			}
+			request.Header.Set("Authorization", "Bearer "+bearer)
+			recorder := httptest.NewRecorder()
+			routes.ServeHTTP(recorder, request)
+			assert.Equal(t, scenario.status, recorder.Code, recorder.Body.String())
+			require.NoError(t, database.First(&after, user.Id).Error)
+			require.NoError(t, database.First(&afterToken, token.Id).Error)
+			if scenario.status == http.StatusOK {
+				assert.Equal(t, beforeModeration+1, moderationCalls.Load())
+				assert.Equal(t, beforeGuard+1, guardCalls.Load())
+				assert.Equal(t, beforeDispatch+1, dispatched.Load())
+				assert.Less(t, after.Quota, before.Quota)
+				assert.Equal(t, before.Quota-after.Quota, beforeToken.RemainQuota-afterToken.RemainQuota)
+				assert.NotContains(t, recorder.Body.String(), "vendor-remix")
+				return
+			}
+			var taskErr dto.TaskError
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &taskErr))
+			assert.Equal(t, scenario.code, taskErr.Code)
+			assert.Equal(t, beforeModeration, moderationCalls.Load())
+			assert.Equal(t, beforeGuard, guardCalls.Load())
+			assert.Equal(t, beforeDispatch, dispatched.Load())
+			assert.Equal(t, before.Quota, after.Quota)
+			assert.Equal(t, beforeToken.RemainQuota, afterToken.RemainQuota)
+		})
+	}
 }
 
 // Local task rejections carry a message but no cause; the response and the

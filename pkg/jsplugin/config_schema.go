@@ -177,6 +177,9 @@ func (p *LoadedPlugin) ValidateConfig(config json.RawMessage) (json.RawMessage, 
 		if err != nil {
 			return nil, err
 		}
+		if fields, ok := value.(map[string]any); ok && p.Engine.key == "content-moderation" && p.Engine.moderationInput {
+			normalizeModerationInputConfig(fields)
+		}
 		if validated, err = common.Marshal(value); err != nil {
 			return nil, err
 		}

@@ -2,6 +2,7 @@ package jsplugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -108,7 +110,7 @@ var taskArtifactKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,1
 
 // gatewayCredentialHeaders carry the client's gateway credentials. Driver
 // hooks receive every other request header.
-var gatewayCredentialHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Goog-Api-Key", "Mj-Api-Secret"}
+var gatewayCredentialHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Goog-Api-Key", "Mj-Api-Secret", service.ModerationSystemOneProofHeader, service.PromptGuardProofHeader}
 
 // ClientRequestHeaders is the client's request headers as decoders and driver
 // hooks receive them: the first value of each under its canonical name,
@@ -133,12 +135,14 @@ const maxTaskArtifacts = 64
 const maxTaskPluginPersistedJSONBytes = 1 << 20
 
 type TaskAdaptor struct {
-	plugin         *pluginruntime.LoadedPlugin
-	info           *relaycommon.RelayInfo
-	submit         *requestDescriptor
-	routeRequest   *pluginruntime.RouteRequestContext
-	requestHeaders map[string]string
-	files          []map[string]any
+	plugin                    *pluginruntime.LoadedPlugin
+	info                      *relaycommon.RelayInfo
+	submit                    *requestDescriptor
+	preparedSubmitBody        []byte
+	preparedSubmitContentType string
+	routeRequest              *pluginruntime.RouteRequestContext
+	requestHeaders            map[string]string
+	files                     []map[string]any
 	// hookRequestBody is hookRequestSource as hooks receive it.
 	hookRequestSource map[string]any
 	hookRequestBody   any
@@ -163,6 +167,12 @@ func New(plugin *pluginruntime.LoadedPlugin) *TaskAdaptor { return &TaskAdaptor{
 func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo)   { a.info = info }
 
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
+	projectModeration := requestplugin.SupportsConvertedTaskModeration(a.plugin)
+	if !projectModeration {
+		if auditErr, _ := requestplugin.CheckConvertedTaskModeration(c, info, nil); auditErr != nil {
+			return requestplugin.TaskError(auditErr)
+		}
+	}
 	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
 		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Plugin == a.plugin {
 			if protocolValue, present := c.Get(pluginruntime.ContextKeyProtocolRequest); present {
@@ -231,11 +241,12 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		}
 	}
 	if request, exists := c.Get("task_request"); !exists || refreshed && isBasicTaskRequest(request) {
-		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, "image_to_video"); taskErr != nil {
+		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, cmp.Or(info.Action, constant.TaskActionImageToVideo)); taskErr != nil {
 			return taskErr
 		}
 	}
-	if _, err := a.buildSubmit(c, info); err != nil {
+	descriptor, err := a.buildSubmit(c, info)
+	if err != nil {
 		// utils.fetch failures in the build hook name the host fetched: the
 		// channel base URL or one of the plugin's allowed hosts, which an
 		// installed plugin may point at private hosts.
@@ -243,7 +254,70 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		taskErr.LocalError = true
 		return taskErr
 	}
+	if !projectModeration {
+		auditErr, prepareErr := requestplugin.CheckCustomTaskModeration(c, info, func() ([]byte, string, error) {
+			return a.prepareSubmitModerationBody(c, descriptor)
+		})
+		if prepareErr != nil {
+			return service.TaskErrorWrapper(prepareErr, "build_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
+		}
+		if auditErr != nil {
+			return requestplugin.TaskError(auditErr)
+		}
+		return nil
+	}
+	auditErr, prepareErr := requestplugin.CheckConvertedTaskModeration(c, info, func() (*requestplugin.ConvertedTaskModerationInput, error) {
+		_, text := descriptor.Body.(string)
+		if (descriptor.BodyType == "multipart" && a.plugin.Meta.Key != "sora") || (text && a.plugin.Meta.Key != "jimeng") {
+			return nil, nil
+		}
+		auditBody, contentType, err := a.prepareSubmitModerationBody(c, descriptor)
+		if err != nil || auditBody == nil {
+			return nil, err
+		}
+		if descriptor.BodyType == "multipart" {
+			return soraMultipartModerationInput(auditBody, contentType)
+		}
+		switch a.plugin.Meta.Key {
+		case "alibaba":
+			return alibabaModerationInput(auditBody, descriptor.URL), nil
+		case "doubao", "hailuo", "sunoapi", "vidu", "xai":
+			return structuredMediaModerationInput(a.plugin.Meta.Key, auditBody, descriptor.URL), nil
+		case "google", "vertex-ai":
+			return googleVideoModerationInput(a.plugin.Meta.Key, auditBody, descriptor.URL), nil
+		case "jimeng":
+			return jimengModerationInput(auditBody, descriptor.URL), nil
+		case "kling":
+			return klingModerationInput(auditBody, descriptor.URL), nil
+		case "sora":
+			return soraJSONModerationInput(auditBody, descriptor.URL), nil
+		}
+		return nil, nil
+	})
+	if prepareErr != nil {
+		return service.TaskErrorWrapper(prepareErr, "build_request_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
+	}
+	if auditErr != nil {
+		return requestplugin.TaskError(auditErr)
+	}
 	return nil
+}
+
+func (a *TaskAdaptor) prepareSubmitModerationBody(console *gin.Context, descriptor *requestDescriptor) ([]byte, string, error) {
+	if descriptor.BodyType == "multipart" {
+		body, contentType, err := buildMultipartSubmitBody(console, descriptor)
+		a.preparedSubmitBody, a.preparedSubmitContentType = body, contentType
+		return body, contentType, err
+	}
+	if descriptor.Body == nil {
+		return nil, "", nil
+	}
+	if text, raw := descriptor.Body.(string); raw {
+		return []byte(text), "", nil
+	}
+	body, err := buildJSONSubmitBody(console, descriptor)
+	a.preparedSubmitBody = body
+	return body, "", err
 }
 
 // isBasicTaskRequest reports a task_request ValidateBasicTaskRequest stored.
@@ -365,70 +439,23 @@ func (a *TaskAdaptor) BuildRequestHeader(c *gin.Context, req *http.Request, _ *r
 }
 
 func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayInfo) (io.Reader, error) {
+	if a.preparedSubmitBody != nil {
+		if a.preparedSubmitContentType != "" {
+			c.Request.Header.Set("Content-Type", a.preparedSubmitContentType)
+		}
+		return bytes.NewReader(a.preparedSubmitBody), nil
+	}
 	descriptor, err := a.buildSubmit(c, info)
 	if err != nil {
 		return nil, err
 	}
 	if descriptor.BodyType == "multipart" {
-		form, parseErr := common.ParseMultipartFormReusable(c)
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		defer form.RemoveAll()
-		var body bytes.Buffer
-		writer := multipart.NewWriter(&body)
-		for _, part := range descriptor.Parts {
-			if part.FileRef == "" {
-				header := make(textproto.MIMEHeader)
-				disposition := mime.FormatMediaType("form-data", map[string]string{"name": part.Name})
-				if disposition == "" {
-					return nil, fmt.Errorf("invalid multipart name")
-				}
-				header.Set("Content-Disposition", disposition)
-				destination, createErr := writer.CreatePart(header)
-				if createErr != nil {
-					return nil, createErr
-				}
-				if _, err = io.WriteString(destination, fmt.Sprint(part.Value)); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			field, index, validRef := pluginruntime.ParseFileReference(part.FileRef)
-			files := form.File[field]
-			if !validRef || index >= len(files) {
-				return nil, fmt.Errorf("unknown file reference %q", part.FileRef)
-			}
-			file, openErr := files[index].Open()
-			if openErr != nil {
-				return nil, openErr
-			}
-			filename := part.Filename
-			if filename == "" {
-				filename = files[index].Filename
-			}
-			header := make(textproto.MIMEHeader)
-			disposition := mime.FormatMediaType("form-data", map[string]string{"name": part.Name, "filename": filename})
-			if disposition == "" {
-				file.Close()
-				return nil, fmt.Errorf("invalid multipart name or filename")
-			}
-			header.Set("Content-Disposition", disposition)
-			header.Set("Content-Type", files[index].Header.Get("Content-Type"))
-			destination, copyErr := writer.CreatePart(header)
-			if copyErr == nil {
-				_, copyErr = io.Copy(destination, file)
-			}
-			file.Close()
-			if copyErr != nil {
-				return nil, copyErr
-			}
-		}
-		if err = writer.Close(); err != nil {
+		body, contentType, err := buildMultipartSubmitBody(c, descriptor)
+		if err != nil {
 			return nil, err
 		}
-		c.Request.Header.Set("Content-Type", writer.FormDataContentType())
-		return bytes.NewReader(body.Bytes()), nil
+		c.Request.Header.Set("Content-Type", contentType)
+		return bytes.NewReader(body), nil
 	}
 	if descriptor.Body == nil {
 		return nil, nil
@@ -436,10 +463,74 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 	if text, ok := descriptor.Body.(string); ok {
 		return strings.NewReader(text), nil
 	}
+	body, err := buildJSONSubmitBody(c, descriptor)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(body), nil
+}
+
+func buildMultipartSubmitBody(console *gin.Context, descriptor *requestDescriptor) ([]byte, string, error) {
+	form, err := common.ParseMultipartFormReusable(console)
+	if err != nil {
+		return nil, "", err
+	}
+	defer form.RemoveAll()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for _, part := range descriptor.Parts {
+		header := make(textproto.MIMEHeader)
+		parameters := map[string]string{"name": part.Name}
+		var source io.Reader
+		var file multipart.File
+		if part.FileRef == "" {
+			source = strings.NewReader(fmt.Sprint(part.Value))
+		} else {
+			field, index, validRef := pluginruntime.ParseFileReference(part.FileRef)
+			files := form.File[field]
+			if !validRef || index >= len(files) {
+				return nil, "", fmt.Errorf("unknown file reference %q", part.FileRef)
+			}
+			fileHeader := files[index]
+			file, err = fileHeader.Open()
+			if err != nil {
+				return nil, "", err
+			}
+			source = file
+			parameters["filename"] = cmp.Or(part.Filename, fileHeader.Filename)
+			header.Set("Content-Type", fileHeader.Header.Get("Content-Type"))
+		}
+		disposition := mime.FormatMediaType("form-data", parameters)
+		if disposition == "" {
+			if file != nil {
+				file.Close()
+				return nil, "", fmt.Errorf("invalid multipart name or filename")
+			}
+			return nil, "", fmt.Errorf("invalid multipart name")
+		}
+		header.Set("Content-Disposition", disposition)
+		destination, copyErr := writer.CreatePart(header)
+		if copyErr == nil {
+			_, copyErr = io.Copy(destination, source)
+		}
+		if file != nil {
+			file.Close()
+		}
+		if copyErr != nil {
+			return nil, "", copyErr
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return body.Bytes(), writer.FormDataContentType(), nil
+}
+
+func buildJSONSubmitBody(console *gin.Context, descriptor *requestDescriptor) ([]byte, error) {
 	value := descriptor.Body
 	if descriptor.BodyText != nil {
 		if !bytes.Contains(descriptor.BodyText, []byte(`"__fileRef":`)) {
-			return bytes.NewReader(descriptor.BodyText), nil
+			return descriptor.BodyText, nil
 		}
 		// File placeholders resolve only in the decoded value, which writes
 		// the members sorted; uploads carry no client JSON order to keep.
@@ -447,15 +538,11 @@ func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayIn
 			return nil, err
 		}
 	}
-	inlined, err := inlineJSONFilePlaceholders(c, value)
+	inlined, err := inlineJSONFilePlaceholders(console, value)
 	if err != nil {
 		return nil, err
 	}
-	body, err := common.Marshal(inlined)
-	if err != nil {
-		return nil, err
-	}
-	return bytes.NewReader(body), nil
+	return common.Marshal(inlined)
 }
 
 func maxInlineFileBytes() int64 {

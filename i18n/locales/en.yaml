@@ -97,7 +97,28 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
-moderation.hit_subject: "Content audit notice"
-moderation.hit_body: "A request on your account matched a content rule. If you believe this is a mistake, contact the site administrator with request ID {{.RequestID}}."
-moderation.ban_subject: "Account suspended by content moderation"
-moderation.ban_body: "Your account was suspended after repeated content audit matches. To request a review, contact the site administrator with request ID {{.RequestID}}."
+moderation.hit_subject: "{{if .SiteName}}[{{.SiteName}}] {{end}}Content audit notice"
+moderation.hit_body: |-
+  {{if .RecipientName}}Hello {{.RecipientName}},
+  {{end}}A request on your account matched a content rule.
+  {{if .TriggeredAt}}Triggered at: {{.TriggeredAt}}
+  {{end}}Group: {{.GroupName}}
+  {{if .MatchedCategories}}Matched categories: {{.MatchedCategories}}.
+  {{end}}{{if .HasScore}}Highest score: {{.HighestCategory}} ({{.HighestScore}}).
+  {{end}}{{if .HasViolationCount}}Violations in the current window: {{.ViolationCount}}{{if .HasThreshold}} / {{.BanThreshold}} (configured threshold){{end}}.
+  {{end}}If you believe this is a mistake, contact the site administrator with request ID {{.RequestID}}.
+moderation.ban_subject: "{{if .SiteName}}[{{.SiteName}}] {{end}}Account suspended by content moderation"
+moderation.ban_body: |-
+  {{if .RecipientName}}Hello {{.RecipientName}},
+  {{end}}Your account was suspended after repeated content audit matches.
+  {{if .TriggeredAt}}Triggered at: {{.TriggeredAt}}
+  {{end}}Group: {{.GroupName}}
+  {{if .MatchedCategories}}Matched categories: {{.MatchedCategories}}.
+  {{end}}{{if .HasScore}}Highest score: {{.HighestCategory}} ({{.HighestScore}}).
+  {{end}}{{if .HasViolationCount}}Violations in the current window: {{.ViolationCount}}{{if .HasThreshold}} / {{.BanThreshold}} (configured threshold){{end}}.
+  {{end}}To request a review, contact the site administrator with request ID {{.RequestID}}.
+moderation.cyber_subject: "Upstream cyber policy notice"
+moderation.cyber_body: "The upstream model declined a request under its cyber policy.\nModel: {{.Model}}\nGroup: {{.GroupName}}\nTime: {{.TriggeredAt}}\n{{if .UpstreamMessage}}Upstream explanation: {{.UpstreamMessage}}\n{{end}}If you believe this is a mistake, contact the site administrator with request ID {{.RequestID}}."
+moderation.cyber_session_blocked: "This session is blocked by the upstream cyber policy. Start a new session."
+moderation.prompt_guard_blocked: "The prompt security audit rejected the request. Adjust your input and try again."
+moderation.prompt_guard_unavailable: "The prompt security audit is temporarily unavailable. Try again later."

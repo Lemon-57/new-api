@@ -58,7 +58,7 @@ export function ChannelRequestPluginsField(
     queryFn: listRequestPluginOptions,
     meta: { errorToast: false },
   })
-  const instances = instancesQuery.data ?? []
+  const instances = instancesQuery.data?.instances ?? []
   const plugins = pluginsQuery.data ?? []
   const pluginIcon = (pluginKey: string) => (
     <PluginIcon

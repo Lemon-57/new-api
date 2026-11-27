@@ -115,14 +115,16 @@ type Options struct {
 }
 
 type Engine struct {
-	key       string
-	version   string
-	timeout   time.Duration
-	now       func() time.Time
-	log       func(string)
-	module    *moejs.Module
-	pool      chan *runtimeInstance
-	semaphore chan struct{}
+	key             string
+	version         string
+	moderationAudit bool
+	moderationInput bool
+	timeout         time.Duration
+	now             func() time.Time
+	log             func(string)
+	module          *moejs.Module
+	pool            chan *runtimeInstance
+	semaphore       chan struct{}
 	// parked bounds the runtimes that lent their slot to other calls while
 	// utils.fetch waits on the network; its capacity is the concurrency.
 	parked  chan struct{}

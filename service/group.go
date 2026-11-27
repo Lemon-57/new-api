@@ -107,6 +107,29 @@ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
 	return FilterUserTokenAutoGroups(userGroup, groups)
 }
 
+func ResolveOriginTaskGroup(c *gin.Context, modelName, preferredGroup string, channelID int, explicitPin bool) string {
+	requestedGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	if requestedGroup != "auto" {
+		if explicitPin || model.IsChannelEnabledForGroupModel(requestedGroup, modelName, channelID) {
+			return requestedGroup
+		}
+		return ""
+	}
+	var resolvedGroup string
+	for _, candidate := range GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup)) {
+		if resolvedGroup != "" && candidate != preferredGroup {
+			continue
+		}
+		if model.IsChannelEnabledForGroupModel(candidate, modelName, channelID) {
+			resolvedGroup = candidate
+			if resolvedGroup == preferredGroup {
+				break
+			}
+		}
+	}
+	return resolvedGroup
+}
+
 // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
 func GetGroupsEnabledModels(groups []string) []string {
 	seen := make(map[string]struct{})

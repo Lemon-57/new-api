@@ -72,6 +72,45 @@ func injectGlobals(runtime *moejs.Runtime, identity func() string, now func() ti
 			}
 			return call.fetch(r, moejs.Arg(args, 0))
 		}),
+		"matchModerationKeyword": runtime.Function("matchModerationKeyword", 1, func(realm *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			if call == nil {
+				return moejs.Undefined(), fmt.Errorf("utils.matchModerationKeyword is not available outside hooks")
+			}
+			return call.matchModerationKeyword(realm, moejs.Arg(args, 0))
+		}),
+		"moderationModelInScope": runtime.Function("moderationModelInScope", 0, func(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			if call == nil {
+				return moejs.Undefined(), fmt.Errorf("utils.moderationModelInScope is not available outside hooks")
+			}
+			return call.moderationModelInScope(realm)
+		}),
+		"moderationImageHistory": runtime.Function("moderationImageHistory", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			if call == nil {
+				return moejs.Undefined(), fmt.Errorf("utils.moderationImageHistory is not available outside hooks")
+			}
+			return call.moderationImageHistory(r, moejs.Arg(args, 0))
+		}),
+		"prepareModerationText": runtime.Function("prepareModerationText", 1, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			if call == nil {
+				return moejs.Undefined(), fmt.Errorf("utils.prepareModerationText is not available outside hooks")
+			}
+			return call.prepareModerationText(r, moejs.Arg(args, 0))
+		}),
+		"moderationSystemOneText": runtime.Function("moderationSystemOneText", 0, func(realm *moejs.Realm, _ moejs.Value, _ []moejs.Value) (moejs.Value, error) {
+			call := currentCall()
+			if call == nil || call.transform == nil || call.transform.moderationRequest == nil {
+				return moejs.Undefined(), realm.TypeError("utils.moderationSystemOneText is available only in content moderation ingress")
+			}
+			text, err := systemOneModerationText(call.ctx, call.transform.moderationRequest)
+			if err != nil {
+				return moejs.Undefined(), err
+			}
+			return realm.FromGo(text)
+		}),
 		"paramOverride": runtime.Function("paramOverride", 2, func(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (moejs.Value, error) {
 			call := currentCall()
 			if call == nil {

@@ -16,8 +16,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { webcrypto } from 'node:crypto'
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
+import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -32,6 +41,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import type { TaskPluginOption } from '@/features/channels/api'
 import type { RequestPluginInstance } from '@/features/task-plugins/types'
+import french from '@/i18n/locales/fr.json'
 import { api } from '@/lib/api'
 
 import { RequestProcessing } from '..'
@@ -105,10 +115,31 @@ const taskPlugin: TaskPluginOption = {
   provider: false,
 }
 
+const moderationPlugin: TaskPluginOption = {
+  key: 'content-moderation',
+  name: 'Content moderation',
+  models: [],
+  task: false,
+  provider: false,
+  transform: true,
+  configSchema: {
+    type: 'object',
+    properties: {
+      openAIProxyId: { type: 'string', title: 'OpenAI saved proxy' },
+    },
+  },
+}
+
 let instances: RequestPluginInstance[]
 let client: QueryClient
+let riskControlEnabled: boolean | undefined
+let sitePromptGuardConfigured: boolean | undefined
+let configVersion: number
 
 beforeEach(() => {
+  riskControlEnabled = undefined
+  sitePromptGuardConfigured = undefined
+  configVersion = 7
   instances = [
     {
       id: 'rp_aaaa1111',
@@ -148,10 +179,44 @@ beforeEach(() => {
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/request_plugin/instances') {
-      return { data: { success: true, data: { instances } } }
+      return {
+        data: {
+          success: true,
+          data: {
+            instances,
+            config_version: configVersion,
+            risk_control_enabled: riskControlEnabled,
+            site_prompt_guard_configured: sitePromptGuardConfigured,
+          },
+        },
+      }
     }
     if (url === '/api/task_plugin_options') {
-      return { data: { success: true, data: [filterPlugin, taskPlugin] } }
+      return {
+        data: {
+          success: true,
+          data: [filterPlugin, taskPlugin, moderationPlugin],
+        },
+      }
+    }
+    if (url === '/api/request_plugin/moderation/proxies') {
+      return {
+        data: {
+          success: true,
+          data: {
+            config_version: 7,
+            proxies: [
+              {
+                id: 'proxy-active',
+                name: 'In use proxy',
+                in_use: true,
+                expires_at: 1700000000,
+                expired: true,
+              },
+            ],
+          },
+        },
+      }
     }
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default', 'vip', 'svip'] } }
@@ -172,6 +237,7 @@ afterEach(() => {
   cleanup()
   client.clear()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 function mockSave() {
@@ -181,6 +247,7 @@ function mockSave() {
       data: {
         success: true,
         data: {
+          config_version: 8,
           instances: saved.map((instance) => ({
             ...instance,
             id: instance.id || 'rp_new00001',
@@ -192,9 +259,14 @@ function mockSave() {
 }
 
 function renderInstances(language?: ReturnType<typeof createInstance>) {
+  const route = createRootRoute({ component: RequestProcessing })
+  const router = createRouter({
+    routeTree: route,
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
   const view = (
     <QueryClientProvider client={client}>
-      <RequestProcessing />
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
   return render(
@@ -202,7 +274,7 @@ function renderInstances(language?: ReturnType<typeof createInstance>) {
   )
 }
 
-async function openNewInstance() {
+async function openNewInstance(plugin = /Request filter/) {
   const user = userEvent.setup()
   renderInstances()
   await screen.findByText('Block secrets')
@@ -210,11 +282,949 @@ async function openNewInstance() {
   const picker = await screen.findByRole('dialog', {
     name: 'Add request processing',
   })
-  await user.click(
-    within(picker).getByRole('button', { name: /Request filter/ })
-  )
+  await user.click(within(picker).getByRole('button', { name: plugin }))
   return { user, dialog: screen.getByRole('dialog') }
 }
+
+test('pausing risk control preserves the instance list and settings', async () => {
+  riskControlEnabled = true
+  const put = vi.spyOn(api, 'put').mockImplementation(async () => {
+    riskControlEnabled = false
+    configVersion = 8
+    return {
+      data: {
+        success: true,
+        data: { config_version: 8, risk_control_enabled: false },
+      },
+    }
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  const switcher = await screen.findByRole('switch', { name: 'Risk control' })
+  expect(switcher).toBeChecked()
+  await user.click(switcher)
+  await waitFor(() => expect(switcher).not.toBeChecked())
+  expect(put).toHaveBeenCalledExactlyOnceWith(
+    '/api/request_plugin/moderation/risk-control',
+    { risk_control_enabled: false, expected_config_version: 7 },
+    expect.anything()
+  )
+  expect(screen.getByText('Block secrets')).toBeVisible()
+})
+
+test('resuming risk control requires confirmation before writing', async () => {
+  riskControlEnabled = false
+  const put = vi.spyOn(api, 'put').mockImplementation(async () => {
+    riskControlEnabled = true
+    configVersion = 8
+    return {
+      data: {
+        success: true,
+        data: { config_version: 8, risk_control_enabled: true },
+      },
+    }
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  const switcher = await screen.findByRole('switch', { name: 'Risk control' })
+  expect(switcher).not.toBeChecked()
+  await user.click(switcher)
+  const dialog = await screen.findByRole('alertdialog', {
+    name: 'Enable risk control?',
+  })
+  expect(put).not.toHaveBeenCalled()
+  await user.click(within(dialog).getByRole('button', { name: 'Enable' }))
+  await waitFor(() => expect(switcher).toBeChecked())
+  expect(put).toHaveBeenCalledExactlyOnceWith(
+    '/api/request_plugin/moderation/risk-control',
+    {
+      risk_control_enabled: true,
+      expected_config_version: 7,
+      confirm_prompt_guard_blocking: true,
+    },
+    expect.anything()
+  )
+})
+
+test('the site allowlist selects users by email and saves only the verified revision and IDs', async () => {
+  riskControlEnabled = false
+  const scope = 'moderation.allowlist.update'
+  const existingGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/moderation/allowlist') {
+      return {
+        data: {
+          success: true,
+          data: {
+            config_version: 7,
+            risk_control_log_only_user_ids: [12],
+            users: [{ id: 12, email: 'saved@example.test', username: 'saved' }],
+          },
+        },
+      }
+    }
+    if (url.startsWith('/api/user/search?')) {
+      expect(
+        new URL(url, 'http://fixture.invalid').searchParams.get('keyword')
+      ).toBe('reviewer@example.test')
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              { id: 34, email: 'reviewer@example.test', username: 'reviewer' },
+            ],
+          },
+        },
+      }
+    }
+    if (url.endsWith('/methods')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope,
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
+    if (!existingGet) throw new Error(`Unexpected GET ${url}`)
+    return existingGet(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        scope,
+        method: '2fa',
+        proof_token: 'fixture-allowlist-proof',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: {
+      success: true,
+      data: { config_version: 8, risk_control_log_only_user_ids: [12, 34] },
+    },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Risk control allowlist' })
+  )
+  const dialog = screen.getByRole('dialog', { name: 'Risk control allowlist' })
+  expect(
+    await within(dialog).findByText('saved@example.test · saved (#12)')
+  ).toBeVisible()
+  const save = within(dialog).getByRole('button', { name: 'Save' })
+  expect(save).toBeDisabled()
+  await user.type(
+    within(dialog).getByRole('combobox', {
+      name: 'Search by email, username or user ID',
+    }),
+    'reviewer@example.test'
+  )
+  await screen.findByRole('option', { name: /reviewer@example\.test/ })
+  await user.keyboard('{ArrowDown}{Enter}')
+  expect(
+    await within(dialog).findByText('reviewer@example.test · reviewer (#34)')
+  ).toBeVisible()
+  await user.click(save)
+  expect(put).not.toHaveBeenCalled()
+  await user.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  const request = {
+    expected_config_version: 7,
+    risk_control_log_only_user_ids: [12, 34],
+  }
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledExactlyOnceWith(
+      '/api/request_plugin/moderation/allowlist',
+      request,
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'fixture-allowlist-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ scope, context: request }),
+    expect.anything()
+  )
+  expect(
+    await screen.findByRole('switch', { name: 'Risk control' })
+  ).not.toBeChecked()
+})
+
+test('the CyberPolicy session setting saves its own switch and valid duration through step-up', async () => {
+  riskControlEnabled = false
+  const scope = 'moderation.cyber_session.update'
+  const existingGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/moderation/cyber-session') {
+      return {
+        data: {
+          success: true,
+          data: {
+            config_version: 7,
+            enabled: false,
+            ttl_seconds: 3600,
+            max_ttl_seconds: 9223372036,
+            legacy_instance_settings: true,
+            cache_configured: true,
+          },
+        },
+      }
+    }
+    if (url.endsWith('/methods')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope,
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
+    if (!existingGet) throw new Error(`Unexpected GET ${url}`)
+    return existingGet(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        scope,
+        method: '2fa',
+        proof_token: 'fixture-cyber-session-proof',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: {
+      success: true,
+      data: { config_version: 8, enabled: true, ttl_seconds: 90 },
+    },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'CyberPolicy session blocking' })
+  )
+  const dialog = screen.getByRole('dialog', {
+    name: 'CyberPolicy session blocking',
+  })
+  const toggle = await within(dialog).findByRole('switch', {
+    name: 'Block sessions across requests',
+  })
+  const ttl = within(dialog).getByRole('spinbutton', {
+    name: 'Session block duration (seconds)',
+  })
+  const save = within(dialog).getByRole('button', { name: 'Save' })
+  expect(toggle).not.toBeChecked()
+  expect(ttl).toHaveValue(3600)
+  expect(
+    within(dialog).getByText(/Saving a site policy replaces legacy/)
+  ).toBeVisible()
+  await user.click(toggle)
+  await user.clear(ttl)
+  await user.type(ttl, '0')
+  await waitFor(() => expect(save).toBeDisabled())
+  expect(ttl).toHaveAttribute('aria-invalid', 'true')
+  await user.clear(ttl)
+  await user.type(ttl, '90')
+  await waitFor(() => expect(save).toBeEnabled())
+  await user.click(save)
+  expect(put).not.toHaveBeenCalled()
+  await user.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  const request = { expected_config_version: 7, enabled: true, ttl_seconds: 90 }
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledExactlyOnceWith(
+      '/api/request_plugin/moderation/cyber-session',
+      request,
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'fixture-cyber-session-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ scope, context: request }),
+    expect.anything()
+  )
+  expect(
+    await screen.findByRole('switch', { name: 'Risk control' })
+  ).not.toBeChecked()
+})
+
+test('key management deletes the selected masked key from only the selected engine after verification', async () => {
+  instances = [
+    {
+      id: 'rp_review',
+      name: 'Review fixture',
+      plugin: 'content-moderation',
+      enabled: false,
+      global: true,
+      groups: [],
+      models: [],
+      config: {},
+    },
+  ]
+  const scope = 'moderation.provider_keys.update'
+  const fingerprint = 'a'.repeat(64)
+  const openAIKeys = {
+    keys: [{ fingerprint, masked: '••••1234' }],
+    locked: false,
+  }
+  const typeSafeKeys = {
+    keys: [{ fingerprint: 'b'.repeat(64), masked: '••••9876' }],
+    locked: false,
+  }
+  const get = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/moderation/keys') {
+      return {
+        data: {
+          success: true,
+          data: {
+            config_version: 7,
+            engines: { openai: openAIKeys, typesafe: typeSafeKeys },
+          },
+        },
+      }
+    }
+    if (url.endsWith('/methods')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope,
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
+    if (!get) throw new Error(`Unexpected GET ${url}`)
+    return get(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        scope,
+        method: '2fa',
+        proof_token: 'fixture-key-proof',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        config_version: 8,
+        engines: {
+          openai: { keys: [], locked: false },
+          typesafe: typeSafeKeys,
+        },
+      },
+    },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(await screen.findByRole('button', { name: 'Manage Keys' }))
+  const dialog = screen.getByRole('dialog', { name: 'Manage Keys' })
+  await user.click(await within(dialog).findByRole('tab', { name: 'TypeSafe' }))
+  expect(
+    await within(dialog).findByRole('checkbox', { name: 'Remove key ••••9876' })
+  ).not.toBeChecked()
+  expect(
+    within(dialog).queryByRole('checkbox', { name: 'Remove key ••••1234' })
+  ).not.toBeInTheDocument()
+  await user.click(within(dialog).getByRole('tab', { name: 'OpenAI' }))
+  const remove = await within(dialog).findByRole('checkbox', {
+    name: 'Remove key ••••1234',
+  })
+  expect(within(dialog).queryByText('••••9876')).not.toBeInTheDocument()
+  expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
+  await user.click(remove)
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  expect(put).not.toHaveBeenCalled()
+  await user.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  const request = {
+    expected_config_version: 7,
+    instance_id: 'rp_review',
+    engine: 'openai',
+    mode: 'append',
+    keys: [],
+    delete_hashes: [fingerprint],
+  }
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledExactlyOnceWith(
+      '/api/request_plugin/moderation/keys',
+      request,
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'fixture-key-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      scope,
+      context: {
+        expected_config_version: 7,
+        instance_id: 'rp_review',
+        engine: 'openai',
+        mode: 'append',
+        delete_hashes: [fingerprint],
+        key_digest:
+          'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      },
+    }),
+    expect.anything()
+  )
+})
+
+test('the moderation mail language label follows the interface language', async () => {
+  riskControlEnabled = false
+  const previousGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/moderation/mail-template') {
+      return { data: { success: false, message: 'Template unavailable' } }
+    }
+    if (!previousGet) throw new Error(`Unexpected GET ${url}`)
+    return previousGet(url, config)
+  })
+  const language = createInstance()
+  await language.init({
+    lng: 'en',
+    fallbackLng: false,
+    resources: { en: { translation: {} }, fr: french },
+  })
+  const user = userEvent.setup()
+  renderInstances(language)
+  await user.click(
+    await screen.findByRole('button', { name: 'Moderation email templates' })
+  )
+  expect(
+    within(screen.getByRole('dialog')).getByLabelText('Language')
+  ).toBeVisible()
+
+  await act(() => language.changeLanguage('fr'))
+
+  expect(
+    within(screen.getByRole('dialog')).getByLabelText('Langue')
+  ).toBeVisible()
+})
+
+test('moderation mail previews an unsaved draft without saving or loading links', async () => {
+  riskControlEnabled = false
+  const previousGet = vi.mocked(api.get).getMockImplementation()
+  const template = { subject: 'Default notice', html: '<p>{{request_id}}</p>' }
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/moderation/mail-template') {
+      return {
+        data: {
+          success: true,
+          data: {
+            config_version: 7,
+            is_custom: false,
+            template,
+            default_template: template,
+            placeholders: ['request_id'],
+            max_subject: 200,
+            max_html: 30000,
+          },
+        },
+      }
+    }
+    if (!previousGet) throw new Error(`Unexpected GET ${url}`)
+    return previousGet(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        subject: 'Draft notice',
+        html: '<p>Preview content</p><a href="https://example.test">Help</a>',
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put')
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Moderation email templates' })
+  )
+  const dialog = screen.getByRole('dialog', {
+    name: 'Moderation email templates',
+  })
+  const subject = await within(dialog).findByRole('textbox', {
+    name: 'Subject',
+  })
+  await user.clear(subject)
+  await user.type(subject, 'Draft notice')
+  await user.click(within(dialog).getByRole('button', { name: 'Preview' }))
+  const frame = await within(dialog).findByTitle('Email preview')
+  expect(frame).toHaveAttribute('sandbox', '')
+  expect(frame.getAttribute('srcdoc')).toContain("default-src 'none'")
+  expect(frame.getAttribute('srcdoc')).toContain('Preview content')
+  expect(frame.getAttribute('srcdoc')).not.toContain('href=')
+  expect(post).toHaveBeenCalledWith(
+    '/api/request_plugin/moderation/mail-template/preview',
+    {
+      event: 'content_moderation.violation_notice',
+      locale: 'en',
+      template: { ...template, subject: 'Draft notice' },
+    },
+    expect.anything()
+  )
+  expect(put).not.toHaveBeenCalled()
+})
+
+test('restoring a moderation mail template requires proof and removes only its override', async () => {
+  riskControlEnabled = false
+  const previousGet = vi.mocked(api.get).getMockImplementation()
+  const scope = 'moderation.mail_templates.update'
+  const defaults = { subject: 'Built-in notice', html: '<p>{{request_id}}</p>' }
+  const saved = {
+    config_version: 7,
+    is_custom: true,
+    template: { ...defaults, subject: 'Custom notice' },
+    default_template: defaults,
+    placeholders: ['request_id'],
+    max_subject: 200,
+    max_html: 30000,
+  }
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/moderation/mail-template') {
+      return { data: { success: true, data: saved } }
+    }
+    if (url.endsWith('/methods')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope,
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }
+    }
+    if (!previousGet) throw new Error(`Unexpected GET ${url}`)
+    return previousGet(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        scope,
+        method: '2fa',
+        proof_token: 'fixture-mail-proof',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        ...saved,
+        config_version: 8,
+        is_custom: false,
+        template: defaults,
+      },
+    },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Moderation email templates' })
+  )
+  const dialog = screen.getByRole('dialog', {
+    name: 'Moderation email templates',
+  })
+  await user.click(
+    await within(dialog).findByRole('button', { name: 'Restore defaults' })
+  )
+  const confirmation = screen.getByRole('alertdialog', {
+    name: 'Restore defaults',
+  })
+  expect(put).not.toHaveBeenCalled()
+  await user.click(
+    within(confirmation).getByRole('button', { name: 'Restore defaults' })
+  )
+  await user.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  expect(put).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  const target = {
+    expected_config_version: 7,
+    event: 'content_moderation.violation_notice',
+    locale: 'en',
+  }
+  await waitFor(() => {
+    expect(
+      within(dialog).getByRole('textbox', { name: 'Subject' })
+    ).toHaveValue('Built-in notice')
+    expect(
+      within(dialog).getByRole('button', { name: 'Restore defaults' })
+    ).toBeDisabled()
+  })
+  expect(post).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      scope,
+      context: { ...target, template_digest: '' },
+    }),
+    expect.anything()
+  )
+  expect(put).toHaveBeenCalledExactlyOnceWith(
+    '/api/request_plugin/moderation/mail-template',
+    { ...target, template: null },
+    expect.objectContaining({
+      headers: { 'X-Security-Proof': 'fixture-mail-proof' },
+      singleUseAuthorization: true,
+    })
+  )
+})
+
+test.each([
+  { state: 'new policy', invalidPolicy: false, instancesUnavailable: false },
+  {
+    state: 'malformed stored policy',
+    invalidPolicy: true,
+    instancesUnavailable: false,
+  },
+  {
+    state: 'unavailable instance list',
+    invalidPolicy: false,
+    instancesUnavailable: true,
+  },
+])(
+  'site Prompt Guard can be saved after verification with $state',
+  async ({ invalidPolicy, instancesUnavailable }) => {
+    vi.stubGlobal('crypto', webcrypto)
+    riskControlEnabled = false
+    instances = []
+    const scope = 'moderation.prompt_guard.update'
+    const previousGet = vi.mocked(api.get).getMockImplementation()
+    const initial = {
+      instance_id: 'site-prompt-guard',
+      config_version: 7,
+      configured: invalidPolicy || instancesUnavailable,
+      risk_control_enabled: instancesUnavailable,
+      policy_load_error: invalidPolicy
+        ? 'invalid_site_prompt_guard'
+        : undefined,
+      policy: {
+        all_groups: !invalidPolicy,
+        groups: [],
+        config: { promptGuardMode: instancesUnavailable ? 'blocking' : 'off' },
+      },
+      schema: {
+        type: 'object',
+        properties: {
+          promptGuardMode: {
+            type: 'string',
+            title: 'Prompt Guard mode',
+            enum: ['off', 'async_audit', 'blocking'],
+            enumTitles: ['Off', 'Background review', 'Blocking review'],
+          },
+        },
+      },
+    }
+    vi.mocked(api.get).mockImplementation(async (url, config) => {
+      if (instancesUnavailable && url === '/api/request_plugin/instances') {
+        return {
+          data: { success: false, message: 'Instance catalog is unavailable' },
+        }
+      }
+      if (url === '/api/request_plugin/moderation/prompt_guard/config') {
+        return { data: { success: true, data: initial } }
+      }
+      if (url.endsWith('/methods')) {
+        return {
+          data: {
+            success: true,
+            data: {
+              scope,
+              methods: [{ method: '2fa', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            },
+          },
+        }
+      }
+      if (!previousGet) throw new Error(`Unexpected GET ${url}`)
+      return previousGet(url, config)
+    })
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          scope,
+          method: '2fa',
+          proof_token: 'fixture-guard-config-proof',
+          expires_at: Math.floor(Date.now() / 1000) + 60,
+        },
+      },
+    })
+    const policy = {
+      all_groups: true,
+      groups: [],
+      config: { promptGuardMode: instancesUnavailable ? 'off' : 'async_audit' },
+    }
+    const put = vi.spyOn(api, 'put').mockResolvedValue({
+      data: {
+        success: true,
+        data: { ...initial, configured: true, config_version: 8, policy },
+      },
+    })
+    const user = userEvent.setup()
+    renderInstances()
+    if (instancesUnavailable) {
+      expect(
+        await screen.findByText('Instance catalog is unavailable')
+      ).toBeVisible()
+      expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+    }
+    await user.click(
+      await screen.findByRole('button', { name: 'Site Prompt Guard policy' })
+    )
+    const dialog = screen.getByRole('dialog', {
+      name: 'Site Prompt Guard policy',
+    })
+    if (invalidPolicy) {
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        'Configuration load error: invalid_site_prompt_guard'
+      )
+      await user.click(
+        within(dialog).getByRole('switch', { name: 'All Groups' })
+      )
+    }
+    await user.click(
+      await within(dialog).findByRole('combobox', { name: 'Prompt Guard mode' })
+    )
+    await user.click(
+      await screen.findByRole('option', {
+        name: instancesUnavailable ? 'Off' : 'Background review',
+      })
+    )
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+    expect(put).not.toHaveBeenCalled()
+    await user.type(
+      await screen.findByLabelText('Authenticator code or backup code'),
+      '123456'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledExactlyOnceWith(
+        '/api/request_plugin/moderation/prompt_guard/config',
+        {
+          expected_config_version: 7,
+          policy_json: JSON.stringify(policy),
+          confirm_prompt_guard_blocking: false,
+        },
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'fixture-guard-config-proof' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+    expect(post).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        scope,
+        context: {
+          expected_config_version: 7,
+          policy_digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        },
+      }),
+      expect.anything()
+    )
+  }
+)
+
+test('the content moderation editor hides the inactive legacy Prompt Guard controls after site takeover', async () => {
+  sitePromptGuardConfigured = true
+  instances = [
+    {
+      id: 'rp_legacy_guard',
+      name: 'Review fixture',
+      plugin: 'content-moderation',
+      enabled: false,
+      global: true,
+      groups: [],
+      models: [],
+      config: { promptGuardMode: 'blocking' },
+    },
+  ]
+  const previousGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/task_plugin_options') {
+      return {
+        data: {
+          success: true,
+          data: [
+            {
+              ...moderationPlugin,
+              configSchema: {
+                type: 'object',
+                properties: {
+                  promptGuardMode: {
+                    type: 'string',
+                    title: 'Prompt Guard mode',
+                    enum: ['off', 'blocking'],
+                  },
+                  blockMessage: { type: 'string', title: 'Block message' },
+                },
+              },
+            },
+          ],
+        },
+      }
+    }
+    if (!previousGet) throw new Error(`Unexpected GET ${url}`)
+    return previousGet(url, config)
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Edit Review fixture' })
+  )
+  const dialog = screen.getByRole('dialog')
+  expect(
+    within(dialog).getByRole('textbox', { name: 'Block message' })
+  ).toBeVisible()
+  expect(
+    within(dialog).queryByRole('combobox', { name: 'Prompt Guard mode' })
+  ).not.toBeInTheDocument()
+})
+
+test('the saved proxy catalog submits new URLs once and prevents deleting a referenced proxy', async () => {
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: { config_version: 8, proxies: [] } },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Saved audit proxies' })
+  )
+  const dialog = screen.getByRole('dialog', { name: 'Saved audit proxies' })
+  expect(
+    await within(dialog).findByRole('button', { name: 'Delete In use proxy' })
+  ).toBeDisabled()
+  const bound = within(dialog).getByRole('group', { name: 'In use proxy' })
+  expect(within(bound).getByLabelText('Proxy URL')).toHaveValue('')
+  await user.click(within(dialog).getByRole('button', { name: 'Add proxy' }))
+  const url = within(dialog).getAllByLabelText('Proxy URL')[1]
+  expect(url).toHaveAttribute('type', 'password')
+  await user.type(within(dialog).getAllByLabelText('Name')[1], 'Secondary')
+  fireEvent.change(url, { target: { value: 'socks5h://example.invalid:1080' } })
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/request_plugin/moderation/proxies',
+      {
+        expected_config_version: 7,
+        proxies: [
+          { id: 'proxy-active', name: 'In use proxy' },
+          {
+            name: 'Secondary',
+            url: 'socks5h://example.invalid:1080',
+          },
+        ],
+      },
+      expect.anything()
+    )
+  )
+})
+
+test('a bound proxy with legacy expiry can replace its URL without modifying expiry', async () => {
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: { config_version: 8, proxies: [] } },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Saved audit proxies' })
+  )
+  const dialog = screen.getByRole('dialog', { name: 'Saved audit proxies' })
+  const proxy = await within(dialog).findByRole('group', {
+    name: 'In use proxy',
+  })
+  expect(within(proxy).queryByText('Expires at')).not.toBeInTheDocument()
+  const url = within(proxy).getByLabelText('Proxy URL')
+  expect(url).toHaveAttribute('type', 'password')
+  expect(url).toHaveValue('')
+  fireEvent.change(url, {
+    target: { value: 'socks5h://replacement.invalid:1080' },
+  })
+  expect(
+    within(proxy).queryByRole('button', { name: 'Check proxy quality' })
+  ).not.toBeInTheDocument()
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/request_plugin/moderation/proxies',
+      {
+        expected_config_version: 7,
+        proxies: [
+          {
+            id: 'proxy-active',
+            name: 'In use proxy',
+            url: 'socks5h://replacement.invalid:1080',
+          },
+        ],
+      },
+      expect.anything()
+    )
+  )
+})
+
+test('adding content moderation leaves the instance disabled until explicitly enabled', async () => {
+  const put = mockSave()
+  const { user, dialog } = await openNewInstance(/Content moderation/)
+
+  expect(
+    within(dialog).getByRole('switch', { name: 'Enabled' })
+  ).not.toBeChecked()
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+  await waitFor(() => expect(put).toHaveBeenCalledOnce())
+  expect(put.mock.calls[0][1]).toMatchObject({
+    instances: [...instances, { plugin: 'content-moderation', enabled: false }],
+  })
+})
 
 test('the page shows its title and each instance in order with its scope and plugin', async () => {
   renderInstances()
@@ -255,7 +1265,10 @@ test('moving an instance down saves the whole list in the new order', async () =
   await waitFor(() => expect(put).toHaveBeenCalledOnce())
   expect(put).toHaveBeenCalledWith(
     '/api/request_plugin/instances',
-    { instances: [instances[1], instances[0], instances[2]] },
+    {
+      instances: [instances[1], instances[0], instances[2]],
+      expected_config_version: 7,
+    },
     expect.anything()
   )
   await waitFor(() =>
@@ -280,7 +1293,45 @@ test('deleting an instance after confirmation saves the list without it', async 
   await waitFor(() => expect(put).toHaveBeenCalledOnce())
   expect(put.mock.calls[0][1]).toEqual({
     instances: [instances[0], instances[2]],
+    expected_config_version: 7,
   })
+})
+
+test('an open editor does not use a newer list version for its old draft', async () => {
+  const put = vi.spyOn(api, 'put').mockRejectedValue({
+    response: {
+      status: 409,
+      data: {
+        message: 'Request processing changed. Reload before saving again.',
+      },
+    },
+  })
+  const user = userEvent.setup()
+  renderInstances()
+  await user.click(
+    await screen.findByRole('button', { name: 'Edit Block secrets' })
+  )
+  const dialog = await screen.findByRole('dialog')
+  client.setQueryData(['request-plugin-instances'], {
+    instances: instances.map((item) => ({
+      ...item,
+      name: `${item.name} updated`,
+    })),
+    config_version: 8,
+  })
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/request_plugin/instances',
+      expect.objectContaining({ expected_config_version: 7 }),
+      expect.anything()
+    )
+  )
+  expect(
+    await within(dialog).findByText(
+      'Request processing changed. Reload before saving again.'
+    )
+  ).toBeVisible()
 })
 
 test('adding an instance starts from the plugin cards and can go back to them', async () => {

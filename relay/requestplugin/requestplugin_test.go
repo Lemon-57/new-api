@@ -29,14 +29,19 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"golang.org/x/image/webp"
+	"gorm.io/gorm"
 )
 
 // stagePlugin runs every stage as its instance config says: throw, allocate
@@ -1121,6 +1126,7 @@ func TestContentModerationAppliesConfiguredHTTPStatus(t *testing.T) {
 export const meta = {apiVersion: 1, key: "content-moderation", name: "Moderation", version: "1.2.0", author: {name: "Test"}};
 export function ingress(ctx, req) {
   if (!req.body.model) return {action: "continue"};
+  if (req.body.model === "untrusted-guard-code") return {action: "reject", code: "prompt_guard_blocked", message: "An ordinary plugin rejection"};
   return {action: "reject", code: "moderation.flagged", message: "Please revise"};
 }
 export function reply(ctx, res) {
@@ -1136,8 +1142,12 @@ export function reply(ctx, res) {
 		_, records, apiErr := Ingress(ctx, types.RelayFormatOpenAI)
 		require.NotNil(t, apiErr)
 		assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
-		assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
-		assert.Equal(t, "Please revise (code: moderation.flagged)", apiErr.Error())
+		assert.Equal(t, types.ErrorCodeContentPolicyViolation, apiErr.GetErrorCode())
+		assert.True(t, types.IsSkipRetryError(apiErr))
+		assert.Equal(t, "Please revise", apiErr.Error())
+		taskErr := TaskError(apiErr)
+		assert.True(t, Stopped(taskErr))
+		assert.Same(t, apiErr, TaskContentAuditError(taskErr))
 		require.Len(t, records, 1)
 		assert.Equal(t, &relaycommon.RequestPluginRejected{Code: "moderation.flagged"}, records[0].Rejected)
 	})
@@ -1147,7 +1157,7 @@ export function reply(ctx, res) {
 		writeAnswer(ctx, chatAnswer("never delivered"))
 		finish()
 		assert.Equal(t, http.StatusUnprocessableEntity, recorder.Code)
-		assert.Equal(t, "response_rejected", gjson.Get(recorder.Body.String(), "error.code").Str)
+		assert.JSONEq(t, `{"error":{"type":"content_policy_violation","code":"content_policy_violation","message":"Please revise"}}`, recorder.Body.String())
 		assert.NotContains(t, recorder.Body.String(), "never delivered")
 	})
 	t.Run("committed SSE keeps its HTTP status and emits a policy error", func(t *testing.T) {
@@ -1158,7 +1168,9 @@ export function reply(ctx, res) {
 		_, _ = ctx.Writer.WriteString(chatChunk("never delivered", ""))
 		finish()
 		assert.Equal(t, http.StatusOK, recorder.Code)
-		assert.Contains(t, recorder.Body.String(), `"code":"response_rejected"`)
+		assert.Contains(t, recorder.Body.String(), `"code":"content_policy_violation"`)
+		assert.Contains(t, recorder.Body.String(), `"message":"Please revise"`)
+		assert.Contains(t, recorder.Body.String(), "data: [DONE]")
 		assert.NotContains(t, recorder.Body.String(), "never delivered")
 	})
 	t.Run("first flagged event can set the configured status before headers", func(t *testing.T) {
@@ -1168,9 +1180,230 @@ export function reply(ctx, res) {
 		_, _ = ctx.Writer.WriteString(chatChunk("never delivered", ""))
 		finish()
 		assert.Equal(t, http.StatusUnprocessableEntity, recorder.Code)
-		assert.Contains(t, recorder.Body.String(), `"code":"response_rejected"`)
+		assert.Contains(t, recorder.Body.String(), `"code":"content_policy_violation"`)
 		assert.NotContains(t, recorder.Body.String(), "never delivered")
 	})
+	t.Run("an upstream error with the same code keeps its own envelope", func(t *testing.T) {
+		upstream := types.WithOpenAIError(types.OpenAIError{Type: "invalid_request_error", Code: "content_policy_violation", Message: "Provider output"}, http.StatusForbidden)
+		assert.Nil(t, ContentAuditErrorBody(types.RelayFormatClaude, upstream, ""))
+		assert.False(t, Stopped(TaskError(upstream)))
+	})
+	t.Run("a plugin cannot impersonate a Prompt Guard verdict", func(t *testing.T) {
+		ctx := newContext(`{"model":"untrusted-guard-code","input":"test"}`, "default")
+		_, _, apiErr := Ingress(ctx, types.RelayFormatOpenAIResponses)
+		require.NotNil(t, apiErr)
+		assert.False(t, apiErr.IsLocalContentAudit())
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Equal(t, types.ErrorCodeRequestRejected, apiErr.GetErrorCode())
+	})
+	t.Run("Prompt Guard retains the reason on each client protocol", func(t *testing.T) {
+		for _, fixture := range []struct {
+			code, apiType, googleStatus string
+			status                      int
+		}{
+			{service.PromptGuardBlocked, "permission_error", "PERMISSION_DENIED", http.StatusForbidden},
+			{service.PromptGuardInvalid, "api_error", "UNAVAILABLE", http.StatusServiceUnavailable},
+			{service.PromptGuardUnavailable, "api_error", "UNAVAILABLE", http.StatusServiceUnavailable},
+		} {
+			ctx := newContext(`{}`, "default")
+			apiErr := settle(ctx, Outcome{Rejected: &Rejection{Instance: "guard", Code: fixture.code, status: fixture.status}})
+			require.True(t, apiErr.IsLocalContentAudit())
+			assert.Equal(t, fixture.status, apiErr.StatusCode)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.Same(t, apiErr, TaskContentAuditError(TaskError(apiErr)))
+			for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatClaude, types.RelayFormatGemini} {
+				body, err := common.Marshal(ContentAuditErrorBody(format, apiErr, "audit-request"))
+				require.NoError(t, err)
+				wire := gjson.ParseBytes(body)
+				assert.Equal(t, apiErr.Error(), wire.Get("error.message").Str)
+				if format == types.RelayFormatGemini {
+					assert.EqualValues(t, fixture.status, wire.Get("error.code").Int())
+					assert.Equal(t, fixture.googleStatus, wire.Get("error.status").Str)
+					assert.Equal(t, fixture.code, wire.Get("error.details.0.reason").Str)
+					assert.Equal(t, "type.googleapis.com/google.rpc.ErrorInfo", wire.Get("error.details.0").Map()["@type"].Str)
+					assert.Equal(t, "audit-request", wire.Get("error.details.0.metadata.request_id").Str)
+				} else {
+					assert.Equal(t, fixture.apiType, wire.Get("error.type").Str)
+					assert.Equal(t, fixture.code, wire.Get("error.code").Str)
+					assert.Equal(t, format == types.RelayFormatClaude, wire.Get("type").Exists())
+				}
+			}
+		}
+	})
+}
+
+func TestRiskControlPauseLeavesIndependentCyberPolicyAndOtherPluginsWorking(t *testing.T) {
+	setupPlugins(t, `[]`)
+	plugin, err := jsplugin.DefaultRegistry.Register(`
+export const meta = {apiVersion: 1, key: "content-moderation", name: "Moderation", version: "1.0.0", author: {name: "Fixture"},
+  requiredCapabilities: ["moderation-audit@1"], configSchema: {type:"object",properties:{auditCyberPolicy:{type:"boolean",title:"Record upstream refusals"}}}};
+export function ingress(ctx, req) {
+  if (req.body.input === "checked") return {action:"reject",code:"moderation.flagged",message:"Moderation fixture"};
+  return {action:"continue"};
+}
+export function reply(ctx, res) {
+  if (res.outputs[0].final) return {action:"stop",code:"moderation.flagged",message:"Moderation fixture"};
+  return {action:"continue",hold:16};
+}`, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	connection, err := database.DB()
+	require.NoError(t, err)
+	connection.SetMaxOpenConns(1)
+	previousDB, previousOptions, previousType := model.DB, common.OptionMap, common.MainDatabaseType()
+	model.DB, common.OptionMap = database, map[string]string{}
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		model.DB, common.OptionMap = previousDB, previousOptions
+		common.SetMainDatabaseType(previousType)
+		assert.NoError(t, connection.Close())
+	})
+	require.NoError(t, database.AutoMigrate(&model.Option{}, &model.SystemTask{}, &model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{},
+		&model.ContentModerationIncident{}, &model.ContentModerationRiskEntry{}, &model.ContentModerationSuspension{}, &model.User{}))
+	require.NoError(t, database.Create(&model.Option{Key: request_plugin_setting.InstancesOption, Value: `[
+  {"id":"moderation","name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":{"replies":true,"auditCyberPolicy":true,"auditCyberSessionBlock":true,"auditCyberPolicyEmail":true,"auditEmailOnHit":true,"auditAutoBanEnabled":true,"auditBanThreshold":1}},
+  {"id":"other","name":"Other","plugin":"rp-stages","enabled":true,"global":true,"config":{"echo":"ingress"}}
+]`}).Error)
+	require.NoError(t, model.LoadOptionsFromDatabase())
+	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	previousRedis, previousRedisEnabled, previousSecret := common.RDB, common.RedisEnabled, common.CryptoSecret
+	common.RDB, common.RedisEnabled, common.CryptoSecret = client, true, "moderation-risk-control-fixture"
+	t.Cleanup(func() {
+		common.RDB, common.RedisEnabled, common.CryptoSecret = previousRedis, previousRedisEnabled, previousSecret
+		assert.NoError(t, client.Close())
+	})
+
+	const checked = `{"input":"checked"}`
+	_, _, before := Ingress(newContext(checked, "default"), types.RelayFormatOpenAI)
+	require.NotNil(t, before)
+	assert.Equal(t, types.ErrorCodeContentPolicyViolation, before.GetErrorCode())
+	plan := NewPlan()
+	reply := newReplyCheck(t.Context(), plan, plan.scope(StageReply, "default", "gpt", nil))
+	reply.stream = true
+	output := reply.output(0)
+	reply.add(output, "held text")
+	require.True(t, reply.run([]*replyOutput{output}))
+	require.Empty(t, output.out)
+
+	pausedVersion, err := model.SaveModerationRiskControl(t.Context(), 1, false)
+	require.NoError(t, err)
+	steps, _, allowed := Ingress(newContext(checked, "default"), types.RelayFormatOpenAI)
+	require.Nil(t, allowed)
+	require.Len(t, steps, 1)
+	assert.Equal(t, "other", steps[0].Instance)
+	output.ended = true
+	require.True(t, reply.run([]*replyOutput{output}))
+	assert.Equal(t, "held text", output.out)
+	dry := DryRun(t.Context(), DryRunInput{Format: "openai", Model: "gpt", Body: []byte(checked)})
+	require.NotNil(t, dry.Rejected, "administrative diagnostics remain available during a pause")
+
+	const trustedID = 18
+	newSessionRequest := func(body, requestID, session string) *gin.Context {
+		request := newContext(body, "default")
+		request.Request = request.Request.WithContext(context.WithValue(request.Request.Context(), common.RequestIdKey, requestID))
+		request.Request.Header.Set("Session-Id", session)
+		request.Set("id", trustedID)
+		request.Set("token_id", 37)
+		return request
+	}
+	const benign = `{"input":"regular session content"}`
+	const previouslyBlocked = "synthetic-session"
+	request := newSessionRequest(benign, "paused-cyber-fixture", previouslyBlocked)
+	_, _, allowed = Ingress(request, types.RelayFormatOpenAI)
+	require.Nil(t, allowed)
+	info := newInfo()
+	refusal := service.ParseUpstreamCyberPolicy([]byte(`{"error":{"code":"cyber_policy","message":"Upstream refused"}}`), http.StatusBadRequest)
+	require.NotNil(t, refusal)
+	RecordUpstreamCyberPolicy(request, info, http.StatusBadRequest, refusal)
+	assert.True(t, info.PerformanceBusinessRejection)
+	assert.Equal(t, "Upstream refused", refusal.Error())
+	assert.Equal(t, types.ErrorCode("cyber_policy"), refusal.GetErrorCode())
+	_, _, blocked := Ingress(newSessionRequest(benign, "blocked-session-fixture", previouslyBlocked), types.RelayFormatOpenAI)
+	require.NotNil(t, blocked, "the separately configured session block remains active")
+	assert.Equal(t, types.ErrorCode(service.CyberSessionBlocked), blocked.GetErrorCode())
+
+	resumedVersion, err := model.SaveModerationRiskControl(t.Context(), pausedVersion, true)
+	require.NoError(t, err)
+	_, _, resumed := Ingress(newContext(checked, "default"), types.RelayFormatOpenAI)
+	require.NotNil(t, resumed)
+	assert.Equal(t, types.ErrorCodeContentPolicyViolation, resumed.GetErrorCode())
+
+	trusted := model.User{Id: trustedID, Username: "trusted-fixture", Status: common.UserStatusEnabled, Email: "trusted@example.test"}
+	require.NoError(t, database.Create(&trusted).Error)
+	allowlistVersion, err := model.SaveModerationLogOnlyUsers(t.Context(), resumedVersion, []int{trustedID})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		version, err := model.ReadRequestPluginConfigVersion(context.Background())
+		require.NoError(t, err)
+		_, err = model.SaveModerationLogOnlyUsers(context.Background(), version, []int{})
+		require.NoError(t, err)
+	})
+	const requestID = "trusted-audit-fixture"
+	trustedRequest := newSessionRequest(checked, requestID, previouslyBlocked)
+	steps, _, allowed = Ingress(trustedRequest, types.RelayFormatOpenAI)
+	require.Nil(t, allowed, "scoped moderation matches and existing CyberPolicy session flags do not block a listed user")
+	require.Len(t, steps, 2)
+	assert.Equal(t, "other", steps[1].Instance)
+
+	plan = NewPlan()
+	reply = newReplyCheck(trustedRequest.Request.Context(), plan, plan.scope(StageReply, "default", "gpt", nil))
+	reply.call.User.ID = trustedID
+	output = reply.output(0)
+	reply.add(output, "original reply")
+	output.ended = true
+	require.True(t, reply.run([]*replyOutput{output}))
+	assert.Equal(t, "original reply", output.out)
+
+	const newSession = "new-synthetic-session"
+	const differentConversation = `{"input":"a different conversation"}`
+	upstreamRefused := newSessionRequest(differentConversation, requestID, newSession)
+	_, _, allowed = Ingress(upstreamRefused, types.RelayFormatOpenAI)
+	require.Nil(t, allowed)
+	info = newInfo()
+	RecordUpstreamCyberPolicy(upstreamRefused, info, http.StatusBadRequest, refusal)
+	assert.True(t, info.PerformanceBusinessRejection)
+	assert.Equal(t, "Upstream refused", refusal.Error())
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		records, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Limit: 5})
+		if assert.NoError(check, err) && assert.Len(check, records, 3) {
+			decisions := make(map[string]string, len(records))
+			for _, record := range records {
+				decisions[record.Stage] = record.Decision
+				assert.Equal(check, "only_record", record.Mode)
+				assert.False(check, record.AutoDisabled)
+				assert.Empty(check, record.RiskHash)
+				assert.Empty(check, record.HitEmail)
+				assert.Empty(check, record.BanEmail)
+				assert.Nil(check, record.ViolationCount)
+			}
+			assert.Equal(check, map[string]string{StageIngress: model.ModerationAuditHit, StageReply: model.ModerationAuditHit, service.ModerationUpstreamStage: model.ModerationAuditCyberPolicy}, decisions)
+		}
+	}, 3*time.Second, 10*time.Millisecond)
+	_, err = model.SaveModerationLogOnlyUsers(t.Context(), allowlistVersion, []int{})
+	require.NoError(t, err)
+	_, _, allowed = Ingress(newSessionRequest(differentConversation, "after-removal", newSession), types.RelayFormatOpenAI)
+	assert.Nil(t, allowed, "an allowlisted upstream refusal never stores a new session block")
+	_, _, blocked = Ingress(newSessionRequest(benign, "after-removal", previouslyBlocked), types.RelayFormatOpenAI)
+	require.NotNil(t, blocked)
+	assert.Equal(t, types.ErrorCode(service.CyberSessionBlocked), blocked.GetErrorCode())
+	var incidents int64
+	require.NoError(t, database.Model(&model.ContentModerationIncident{}).Count(&incidents).Error)
+	assert.Zero(t, incidents, "previous log-only events do not turn into violations when the user is removed")
+	require.NoError(t, database.First(&trusted, trustedID).Error)
+	assert.Equal(t, common.UserStatusEnabled, trusted.Status)
+
+	current, err := model.ReadRequestPluginConfigVersion(t.Context())
+	require.NoError(t, err)
+	_, err = model.SaveCyberSessionPolicy(t.Context(), current, model.CyberSessionPolicy{TTLSeconds: 3600})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, database.Where(&model.Option{Key: model.ModerationCyberSessionOption}).Delete(&model.Option{}).Error)
+		require.NoError(t, model.LoadOptionsFromDatabase())
+	})
+	_, _, allowed = Ingress(newSessionRequest(benign, "explicit-site-off", previouslyBlocked), types.RelayFormatOpenAI)
+	assert.Nil(t, allowed, "after saving a site policy, explicit off supersedes even a cached legacy block")
 }
 
 func TestContentModerationObservationDoesNotWaitForAudit(t *testing.T) {
@@ -1994,6 +2227,210 @@ func TestUnavailablePlugin(t *testing.T) {
 	SetUnloadedPlugins(map[string]string{})
 	setInstances(t, `[{"id":"gone","name":"Gone","plugin":"rp-missing","enabled":true,"global":true}]`)
 	assert.Nil(t, NewPlan())
+}
+
+func TestUnavailableContentModerationFollowsAuditPolicy(t *testing.T) {
+	setupPlugins(t, `[]`)
+	const unavailableDetail = "fixture plugin load failure"
+	SetUnloadedPlugins(map[string]string{moderationPluginKey: unavailableDetail})
+	t.Cleanup(func() { SetUnloadedPlugins(nil) })
+	const prompt = `{"model":"gpt","messages":[{"role":"user","content":"Review the current turn"}]}`
+	tests := []struct {
+		name, config    string
+		wantCode        types.ErrorCode
+		wantAuditError  bool
+		wantSynchronous bool
+	}{
+		{name: "fail-open policy keeps the request and reports the failed audit", config: `{"auditMode":"enforce","auditErrorPolicy":"skip","engine":"typesafe"}`, wantAuditError: true, wantSynchronous: true},
+		{name: "no saved error policy uses the fail-open default", config: `{}`, wantAuditError: true, wantSynchronous: true},
+		{name: "observation never blocks on a missing plugin", config: `{"auditMode":"observe","auditErrorPolicy":"reject"}`, wantAuditError: true},
+		{name: "off mode does not attempt an audit", config: `{"auditMode":"off","auditErrorPolicy":"reject"}`},
+		{name: "an excluded model is not audited", config: `{"auditErrorPolicy":"reject","auditModelFilter":"exclude","auditModelNames":"GPT"}`},
+		{name: "only-record policy keeps the request", config: `{"auditErrorPolicy":"reject","auditOnlyRecordUsers":[{"userId":42}]}`, wantAuditError: true},
+		{name: "explicit fail-closed policy stops in scope", config: `{"auditMode":"enforce","auditErrorPolicy":"reject"}`, wantCode: types.ErrorCodeRequestPluginFailed, wantAuditError: true, wantSynchronous: true},
+		{name: "legacy blocking Prompt Guard remains independently fail closed", config: `{"auditMode":"off","auditErrorPolicy":"skip","promptGuardMode":"blocking"}`, wantCode: types.ErrorCode(service.PromptGuardUnavailable)},
+	}
+	for _, fixture := range tests {
+		t.Run(fixture.name, func(t *testing.T) {
+			setInstances(t, `[{"id":"missing-review","name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":`+fixture.config+`}]`)
+			console := newContext(prompt, "default")
+			console.Set("id", 42)
+			common.SetContextKey(console, constant.ContextKeyOriginalModel, "gpt")
+			before, syncBefore := service.ModerationFailures(), service.ModerationSynchronousChecks()
+			steps, _, apiErr := Ingress(console, types.RelayFormatOpenAI)
+			if fixture.wantCode == "" {
+				require.Nil(t, apiErr)
+				assert.Equal(t, prompt, string(storedBody(t, console)))
+			} else {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, fixture.wantCode, apiErr.GetErrorCode())
+				assert.NotContains(t, apiErr.Error(), unavailableDetail)
+			}
+			after, syncAfter := service.ModerationFailures(), service.ModerationSynchronousChecks()
+			if fixture.wantAuditError {
+				assert.Equal(t, "unavailable", stepOf(t, steps, "missing-review", StageIngress).AuditFailure)
+				require.NotNil(t, after.Last)
+				assert.Equal(t, before.Total+1, after.Total)
+				assert.Equal(t, "missing-review", after.Last.InstanceID)
+				assert.Equal(t, "unavailable", after.Last.Class)
+				engine := gjson.Get(fixture.config, "engine").Str
+				if engine == "" {
+					engine = "openai"
+				}
+				assert.Equal(t, engine, after.Last.Engine)
+			} else {
+				assert.Equal(t, before, after)
+			}
+			if fixture.wantSynchronous {
+				assert.Equal(t, syncBefore.Checked+1, syncAfter.Checked)
+				assert.Equal(t, syncBefore.Errors+1, syncAfter.Errors)
+			} else {
+				assert.Equal(t, syncBefore, syncAfter)
+			}
+		})
+	}
+	t.Run("an independent site Guard still decides when moderation is unavailable", func(t *testing.T) {
+		setInstances(t, `[{"id":"missing-review","name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditErrorPolicy":"skip"}}]`)
+		scanner := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			var input struct {
+				Messages []struct{ Content string }
+			}
+			assert.NoError(t, common.DecodeJson(request.Body, &input))
+			if assert.Len(t, input.Messages, 1) {
+				assert.Contains(t, input.Messages[0].Content, "Review the current turn")
+			}
+			_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Unsafe\nCategories: PII"}}]}`)
+		}))
+		t.Cleanup(scanner.Close)
+		policy, err := common.Marshal(map[string]any{"promptGuardMode": "blocking", "promptGuardEndpoints": []map[string]any{{"name": "fixture", "url": scanner.URL}}})
+		require.NoError(t, err)
+		plan := NewPlan()
+		require.NotNil(t, plan)
+		plan.dryRun = true
+		plan.siteGuard = &request_plugin_setting.Instance{ID: model.SitePromptGuardInstanceID, Name: "Prompt Guard", Enabled: true, Global: true, Config: policy}
+		outcome := plan.Run(service.WithIsolatedModerationKeyPool(t.Context()), Call{Stage: StageIngress, Format: string(types.RelayFormatOpenAI),
+			Path: "/v1/chat/completions", Group: "default", Model: "gpt", User: jsplugin.TransformUser{ID: 42}, Body: []byte(prompt)})
+		require.Nil(t, outcome.Failed)
+		require.NotNil(t, outcome.Rejected)
+		assert.Equal(t, service.PromptGuardBlocked, outcome.Rejected.Code)
+		assert.Equal(t, model.SitePromptGuardInstanceID, outcome.Rejected.Instance)
+	})
+}
+
+func TestContentModerationRuntimeFailuresFollowAuditPolicy(t *testing.T) {
+	setupPlugins(t, `[]`)
+	plugin, err := jsplugin.DefaultRegistry.Register(`
+export const meta = {apiVersion:1,key:"content-moderation",name:"Review",version:"1.0.0",author:{name:"Fixture"},requiredCapabilities:["moderation-audit@1"]};
+export function ingress(ctx, req) {
+  const text = req.body.messages?.[0]?.content;
+  if (text === "fixture invalid result") return {action:"invalid"};
+  if (text === "fixture explicit block") return {action:"reject",code:"moderation.flagged",message:"Review refused"};
+  if (text) throw new Error("private fixture runtime message");
+  return {action:"continue"};
+}
+export function reply(ctx, res) {
+  const text = res.outputs[0].text;
+  if (text.includes("fixture explicit block")) return {action:"stop",code:"moderation.flagged",message:"Review refused"};
+  if (res.stream && !text.includes("fixture runtime failure")) return {action:"continue",hold:24};
+  throw new Error("private fixture runtime message");
+}`, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key)) })
+	install := func(t *testing.T, settings string) {
+		t.Helper()
+		setInstances(t, `[{"id":"runtime-review","name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":`+settings+`}]`)
+	}
+	for _, fixture := range []struct {
+		name, settings, text, failure string
+		blocked                       types.ErrorCode
+	}{
+		{"implicit skip", `{}`, "fixture runtime failure", jsplugin.TransformErrorThrow, ""},
+		{"invalid result follows skip", `{"auditErrorPolicy":"skip"}`, "fixture invalid result", jsplugin.TransformErrorResult, ""},
+		{"explicit enforcement", `{"auditErrorPolicy":"reject"}`, "fixture runtime failure", jsplugin.TransformErrorThrow, types.ErrorCodeRequestPluginFailed},
+		{"paused audit has no hook failure", `{"auditMode":"off","auditErrorPolicy":"reject"}`, "fixture runtime failure", "", ""},
+		{"excluded model has no hook failure", `{"auditModelFilter":"exclude","auditModelNames":"GPT","auditErrorPolicy":"reject"}`, "fixture runtime failure", "", ""},
+		{"real content rejection stays enforced", `{"auditErrorPolicy":"skip"}`, "fixture explicit block", "", types.ErrorCodeContentPolicyViolation},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			install(t, fixture.settings)
+			body, err := common.Marshal(map[string]any{"model": "gpt", "messages": []map[string]string{{"role": "user", "content": fixture.text}}})
+			require.NoError(t, err)
+			console := newContext(string(body), "default")
+			console.Request = console.Request.WithContext(context.WithValue(t.Context(), common.RequestIdKey, "audit-runtime-ingress"))
+			console.Set("id", 42)
+			common.SetContextKey(console, constant.ContextKeyOriginalModel, "gpt")
+			before := service.ModerationFailures()
+			steps, record, apiErr := Ingress(console, types.RelayFormatOpenAI)
+			if fixture.blocked == "" {
+				assert.Nil(t, apiErr)
+				assert.Equal(t, body, storedBody(t, console))
+				assert.Empty(t, record)
+			} else {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, fixture.blocked, apiErr.GetErrorCode())
+				assert.NotContains(t, apiErr.Error(), "private fixture runtime message")
+			}
+			after := service.ModerationFailures()
+			if fixture.failure == "" {
+				assert.Equal(t, before, after)
+				assert.False(t, slices.ContainsFunc(steps, func(step relaycommon.RequestPluginStep) bool { return step.Action == "fail" }))
+				return
+			}
+			step := stepOf(t, steps, "runtime-review", StageIngress)
+			assert.Equal(t, "fail", step.Action)
+			assert.Equal(t, fixture.failure, step.Error)
+			assert.Equal(t, "audit_failed", step.AuditFailure)
+			assert.Equal(t, before.Total+1, after.Total)
+		})
+	}
+	for _, fixture := range []struct {
+		name, settings, text string
+		status               int
+		failed               bool
+	}{
+		{"reply skip", `{"replies":true}`, "fixture runtime failure", http.StatusOK, true},
+		{"reply explicitly stops on error", `{"replies":true,"auditErrorPolicy":"reject"}`, "fixture runtime failure", http.StatusInternalServerError, true},
+		{"reply disabled", `{"replies":false,"auditErrorPolicy":"reject"}`, "fixture runtime failure", http.StatusOK, false},
+		{"real reply rejection stays enforced", `{"replies":true,"auditErrorPolicy":"skip"}`, "fixture explicit block", http.StatusForbidden, false},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			install(t, fixture.settings)
+			console, response := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+			console.Request = console.Request.WithContext(context.WithValue(t.Context(), common.RequestIdKey, "audit-runtime-reply"))
+			info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+			finish := Reply(console, types.RelayFormatOpenAI, info)
+			answer := chatAnswer(fixture.text)
+			writeAnswer(console, answer)
+			finish()
+			assert.Equal(t, fixture.status, response.Code)
+			if fixture.status == http.StatusOK {
+				assert.Equal(t, answer, response.Body.String())
+				assert.Empty(t, info.RequestPluginRecord)
+			} else {
+				assert.NotContains(t, response.Body.String(), "private fixture runtime message")
+			}
+			if fixture.failed {
+				step := stepOf(t, info.RequestPluginSteps, "runtime-review", StageReply)
+				assert.Equal(t, "fail", step.Action)
+				assert.Equal(t, "audit_failed", step.AuditFailure)
+			}
+		})
+	}
+	t.Run("skipping a stream failure releases held text and the terminal event", func(t *testing.T) {
+		install(t, `{"replies":true,"auditErrorPolicy":"skip"}`)
+		console, response := replyContext(t, "/v1/chat/completions", types.RelayFormatOpenAI)
+		info := replyInfo(types.RelayFormatOpenAI, relayconstant.RelayModeChatCompletions)
+		finish := Reply(console, types.RelayFormatOpenAI, info)
+		console.Writer.Header().Set("Content-Type", "text/event-stream")
+		const held = "The held text "
+		_, _ = io.WriteString(console.Writer, chatChunk(held, ""))
+		assert.Empty(t, chatText(response.Body.String()))
+		_, _ = io.WriteString(console.Writer, chatChunk("fixture runtime failure", "")+chatChunk("", "stop")+"data: [DONE]\n\n")
+		finish()
+		assert.Equal(t, held+"fixture runtime failure", chatText(response.Body.String()))
+		assert.Contains(t, response.Body.String(), "data: [DONE]")
+		assert.Empty(t, info.RequestPluginRecord)
+	})
 }
 
 func TestJSONBodyAsTheGatewayParsesIt(t *testing.T) {

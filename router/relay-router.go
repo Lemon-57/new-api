@@ -90,76 +90,48 @@ func SetRelayRouter(router *gin.Engine) {
 	{
 		//http router
 		httpRouter := relayV1Router.Group("")
-		httpRouter.Use(middleware.Distribute())
+		httpRouter.Use(middleware.PrepareHTTPCyberAdmission())
 
 		// claude related routes
 		// TODO: /messages/count_tokens is disabled. The current controller.CountClaudeTokens
 		// httpRouter.POST("/messages/count_tokens", controller.CountClaudeTokens)
-		httpRouter.POST("/messages", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatClaude)
-		})
+		registerHTTPRelay(httpRouter, "/messages", types.RelayFormatClaude)
 
 		// chat related routes
-		httpRouter.POST("/completions", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAI)
-		})
-		httpRouter.POST("/chat/completions", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAI)
-		})
+		registerHTTPRelay(httpRouter, "/completions", types.RelayFormatOpenAI)
+		registerHTTPRelay(httpRouter, "/chat/completions", types.RelayFormatOpenAI)
 
 		// response related routes
-		httpRouter.POST("/responses/compact", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIResponsesCompaction)
-		})
+		registerHTTPRelay(httpRouter, "/responses/compact", types.RelayFormatOpenAIResponsesCompaction)
 
 		// alpha search related routes (Codex standalone web search)
-		httpRouter.POST("/alpha/search", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIAlphaSearch)
-		})
+		registerHTTPRelay(httpRouter, "/alpha/search", types.RelayFormatOpenAIAlphaSearch)
 
 		// DeepSeek Search and Fetch API routes
-		httpRouter.POST("/tools/search", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatDeepSeekTools)
-		})
-		httpRouter.POST("/tools/fetch", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatDeepSeekTools)
-		})
+		registerHTTPRelay(httpRouter, "/tools/search", types.RelayFormatDeepSeekTools)
+		registerHTTPRelay(httpRouter, "/tools/fetch", types.RelayFormatDeepSeekTools)
 
 		// image related routes. /images/generations and /images/edits are
 		// host protocol endpoints (openai_image) registered by
 		// SetTaskPluginProtocolRouter; unclaimed models fall back to Relay.
-		httpRouter.POST("/edits", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIImage)
-		})
+		registerHTTPRelay(httpRouter, "/edits", types.RelayFormatOpenAIImage)
 
 		// embedding related routes
-		httpRouter.POST("/embeddings", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatEmbedding)
-		})
+		registerHTTPRelay(httpRouter, "/embeddings", types.RelayFormatEmbedding)
 
 		// audio related routes
-		httpRouter.POST("/audio/transcriptions", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIAudio)
-		})
-		httpRouter.POST("/audio/translations", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIAudio)
-		})
-		httpRouter.POST("/audio/speech", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatOpenAIAudio)
-		})
+		registerHTTPRelay(httpRouter, "/audio/transcriptions", types.RelayFormatOpenAIAudio)
+		registerHTTPRelay(httpRouter, "/audio/translations", types.RelayFormatOpenAIAudio)
+		registerHTTPRelay(httpRouter, "/audio/speech", types.RelayFormatOpenAIAudio)
 
 		// rerank related routes
-		httpRouter.POST("/rerank", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatRerank)
-		})
+		registerHTTPRelay(httpRouter, "/rerank", types.RelayFormatRerank)
 
 		// gemini relay routes
-		httpRouter.POST("/engines/:model/embeddings", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatGemini)
-		})
-		httpRouter.POST("/models/*path", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatGemini)
-		})
+		registerHTTPRelay(httpRouter, "/engines/:model/embeddings", types.RelayFormatGemini)
+		registerHTTPRelay(httpRouter, "/models/*path", types.RelayFormatGemini)
+
+		httpRouter.Use(middleware.Distribute())
 
 		// other relay routes
 		httpRouter.POST("/moderations", func(c *gin.Context) {
@@ -213,13 +185,14 @@ func SetRelayRouter(router *gin.Engine) {
 	relayGeminiRouter.Use(middleware.SystemPerformanceCheck())
 	relayGeminiRouter.Use(middleware.TokenAuth())
 	relayGeminiRouter.Use(middleware.ModelRequestRateLimit())
-	relayGeminiRouter.Use(middleware.Distribute())
 	{
 		// Gemini API 路径格式: /v1beta/models/{model_name}:{action}
-		relayGeminiRouter.POST("/models/*path", func(c *gin.Context) {
-			controller.Relay(c, types.RelayFormatGemini)
-		})
+		registerHTTPRelay(relayGeminiRouter, "/models/*path", types.RelayFormatGemini)
 	}
+}
+
+func registerHTTPRelay(router *gin.RouterGroup, path string, format types.RelayFormat) {
+	router.POST(path, middleware.DistributeRelay(format), func(c *gin.Context) { controller.Relay(c, format) })
 }
 
 func registerMjRouterGroup(relayMjRouter *gin.RouterGroup) {

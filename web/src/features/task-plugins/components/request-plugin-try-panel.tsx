@@ -36,6 +36,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import type { TaskPluginOption } from '@/features/channels/api'
+import { ModerationSampleDialog } from '@/features/request-processing/components/moderation-sample-dialog'
 import { RequestPluginRecord } from '@/features/usage-logs/components/request-plugin-record'
 import type { RequestPluginRecordEntry } from '@/features/usage-logs/types'
 import { toIntlLocale } from '@/i18n/languages'
@@ -60,10 +61,12 @@ import {
 } from '../lib/request-plugins'
 import { diffText } from '../lib/text-diff'
 import type {
+  RequestPluginDryRunRequest,
   RequestPluginDryRunResult,
   RequestPluginInstance,
   RequestPluginSample,
 } from '../types'
+import { ModerationKeyProbePanel } from './ModerationKeyProbePanel'
 
 type RequestPluginTryPanelProps = {
   plugin: TaskPluginOption
@@ -555,6 +558,7 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
     )
   )
   const [pastedReply, setPastedReply] = useState('')
+  const [showAuditSample, setShowAuditSample] = useState(false)
   const [inputError, setInputError] = useState('')
   const [run, setRun] = useState<{
     body: unknown
@@ -611,7 +615,8 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
   const sampleImage =
     image && requestPluginSampleHasImage(sample.body) ? image : null
   const mutation = useMutation({
-    mutationFn: dryRunRequestPlugins,
+    mutationFn: (request: RequestPluginDryRunRequest) =>
+      dryRunRequestPlugins(request),
     meta: { errorToast: false },
   })
   const instanceKey = props.instance ? JSON.stringify(props.instance) : ''
@@ -837,6 +842,35 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
           {t('Uses the current settings.')}
         </p>
       )}
+      {props.plugin.key === 'content-moderation' &&
+        props.plugin.configSchema?.properties.auditKeywordMode && (
+          <>
+            <ModerationKeyProbePanel instance={props.instance} />
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              aria-haspopup='dialog'
+              disabled={!props.instance}
+              onClick={() => setShowAuditSample(true)}
+            >
+              {t('Test draft audit settings')}
+            </Button>
+            {showAuditSample && props.instance && (
+              <ModerationSampleDialog
+                target={{
+                  instance_id: props.instance.id,
+                  engine:
+                    props.instance.config.engine === 'typesafe'
+                      ? 'typesafe'
+                      : 'openai',
+                  draft_config: props.instance.config,
+                }}
+                onClose={() => setShowAuditSample(false)}
+              />
+            )}
+          </>
+        )}
     </aside>
   )
 }

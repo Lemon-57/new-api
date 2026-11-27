@@ -4,10 +4,12 @@
 package requestplugin
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -81,17 +84,22 @@ type Plan struct {
 	// reports is set when an instance's plugin exports the report hook;
 	// response then captures what the gateway writes to the client, once
 	// such an instance is in scope.
-	reports  bool
-	response *responseCapture
-	// socket is set on a Responses WebSocket response.
-	socket bool
+	reports     bool
+	response    *responseCapture
+	socketStage string
 	// replies is set when an instance's plugin exports the reply hook.
 	replies bool
 	// unavailable maps the key of a plugin this node should run but has not
-	// loaded to its load error; its instances fail the request at ingress.
+	// loaded to its load error.
 	unavailable map[string]string
 	// submission is set on a task submission.
-	submission *submission
+	submission    *submission
+	internalAudit bool
+	dryRun        bool
+	siteGuard     *request_plugin_setting.Instance
+	reviewedGuard *request_plugin_setting.Instance
+	guardGate     context.Context
+	socketGuard   *promptGuardRejection
 	// media is the attachment text the request's hooks read.
 	media requestMedia
 }
@@ -101,7 +109,45 @@ type Plan struct {
 // or has no request processing part do not run. Those of a plugin that is
 // enabled but did not load stay in the plan as unavailable.
 func NewPlan() *Plan {
-	return newPlanOf(request_plugin_setting.GetInstances())
+	plan := newPlanOf(request_plugin_setting.GetInstances())
+	activation := model.ActiveSitePromptGuardActivation()
+	if plan == nil && (activation.Degraded || (activation.Instance != nil && activation.Instance.Enabled)) {
+		plan = &Plan{}
+	}
+	if plan != nil {
+		plan.siteGuard = activation.Instance
+	}
+	return plan
+}
+
+func (p *Plan) siteGuardApplies(group string) bool {
+	if p == nil || p.internalAudit {
+		return false
+	}
+	activation := model.ActiveSitePromptGuardActivation()
+	if activation.Degraded {
+		return activation.DegradedFor(group)
+	}
+	return activation.GuardControl.Err() == nil && siteGuardIncludes(activation.Instance, group)
+}
+
+func siteGuardIncludes(instance *request_plugin_setting.Instance, group string) bool {
+	return instance != nil && instance.Enabled && (instance.Global || (group != "" && slices.Contains(instance.Groups, group)))
+}
+
+func (p *Plan) reviewedSiteGuard(instance *request_plugin_setting.Instance, gate context.Context) bool {
+	return p.reviewedGuard != nil && instance != nil && p.guardGate == gate &&
+		(p.reviewedGuard == instance || p.reviewedGuard.ExecutionFingerprint() == instance.ExecutionFingerprint())
+}
+
+func (p *Plan) pendingSiteGuard(activation model.SitePromptGuardActivation, group string) bool {
+	if p.internalAudit {
+		return false
+	}
+	if activation.Degraded {
+		return activation.DegradedFor(group)
+	}
+	return activation.GuardControl.Err() == nil && siteGuardIncludes(activation.Instance, group) && !p.reviewedSiteGuard(activation.Instance, activation.GuardControl)
 }
 
 // unloadedPlugins maps the key of each plugin the last plugin sync found
@@ -175,14 +221,21 @@ func newPlanOf(instances []request_plugin_setting.Instance) *Plan {
 // order: the global ones, then those of group, then the channel's bound ids;
 // each once. One whose plugin lacks the stage hook does not run, nor one whose
 // models leave out model. An unavailable plugin's instance is in scope at
-// ingress only, where it fails the request.
-func (p *Plan) scope(stage, group, model string, bound []string) []*request_plugin_setting.Instance {
+// ingress only.
+func (p *Plan) scope(stage, group, modelName string, bound []string) []*request_plugin_setting.Instance {
+	return p.scopedInstances(stage, group, modelName, bound, p != nil && (p.dryRun || model.ActiveModerationRiskControl().Err() == nil))
+}
+
+func (p *Plan) scopedInstances(stage, group, model string, bound []string, includeModeration bool) []*request_plugin_setting.Instance {
 	if p == nil {
 		return nil
 	}
 	base := reasoning.ParseModelModifiers(model).Base
 	var scoped []*request_plugin_setting.Instance
 	add := func(instance *request_plugin_setting.Instance) {
+		if instance.Plugin == moderationPluginKey && (p.internalAudit || !includeModeration) {
+			return
+		}
 		if slices.Contains(scoped, instance) {
 			return
 		}
@@ -228,6 +281,7 @@ type Call struct {
 	Late          bool
 	Format        string
 	Path          string
+	Route         string
 	Model         string
 	UpstreamModel string
 	Group         string
@@ -255,7 +309,17 @@ type Call struct {
 	// Summary is the request stage summary.
 	Summary *jsplugin.TransformSummary
 	// form is set when Body is the text fields of a multipart form body.
-	form *formBody
+	form                *formBody
+	userEmail           string
+	auditProvider       string
+	auditChannelID      int
+	beforeDispatch      bool
+	realtime            bool
+	deferAudit          bool
+	selectedAudit       bool
+	convertedAudit      bool
+	unreviewedTaskMedia bool
+	guardBody           []byte
 }
 
 // Step is the audit record of one instance run, with the error text an
@@ -271,6 +335,27 @@ type Rejection struct {
 	Code     string `json:"code"`
 	Message  string `json:"message"`
 	status   int
+}
+
+type promptGuardRejection struct {
+	rejection *Rejection
+	gate      context.Context
+	site      *request_plugin_setting.Instance
+	degraded  bool
+}
+
+func (candidate *promptGuardRejection) applies(activation model.SitePromptGuardActivation, group string) bool {
+	if candidate.degraded {
+		return activation.DegradedFor(group)
+	}
+	if candidate.gate.Err() != nil {
+		return false
+	}
+	if candidate.site == nil {
+		return !activation.Configured && activation.RiskControl == candidate.gate
+	}
+	return !activation.Degraded && activation.GuardControl == candidate.gate && siteGuardIncludes(activation.Instance, group) &&
+		(activation.Instance == candidate.site || activation.Instance.ExecutionFingerprint() == candidate.site.ExecutionFingerprint())
 }
 
 type Failure struct {
@@ -297,15 +382,121 @@ type Outcome struct {
 	Record   []relaycommon.RequestPluginRecord
 	Rejected *Rejection
 	Failed   *Failure
+	guard    *promptGuardRejection
 }
 
 // Run runs call.Stage on the instances in scope. It stops at the first
 // rejection or failure of an instance whose plugin is not optional.
-func (p *Plan) Run(ctx context.Context, call Call) Outcome {
+func (p *Plan) Run(ctx context.Context, call Call) (outcome Outcome) {
+	if p != nil && call.Stage == StageIngress {
+		defer func() { p.resolvePromptGuard(&outcome, call) }()
+	}
+	activation := model.ActiveSitePromptGuardActivation()
+	site, configured := activation.Instance, activation.Configured
+	if p != nil && p.dryRun {
+		site, configured = p.siteGuard, p.siteGuard != nil
+	}
+	if p == nil || call.Stage != StageIngress || (call.Late && !call.Unpriced) || p.internalAudit || call.deferAudit {
+		return p.runInstances(ctx, call, activation.RiskControl, configured)
+	}
+	var guard <-chan service.PromptGuardResult
+	started := siteGuardIncludes(site, call.Group) && (p.dryRun || (!activation.Degraded && activation.GuardControl.Err() == nil && (call.realtime || !p.reviewedSiteGuard(site, activation.GuardControl))))
+	if started {
+		guardContext := ctx
+		if !p.dryRun {
+			var stop func()
+			guardContext, stop = service.WithModerationRiskControl(ctx, activation.GuardControl)
+			defer stop()
+		}
+		guard = service.StartSitePromptGuard(guardContext, site, p.promptGuardInput(call, call.Body))
+	}
+	outcome = p.runInstances(ctx, call, activation.RiskControl, configured)
+	var decision service.PromptGuardResult
+	if guard != nil {
+		decision = <-guard
+	}
+	current := site
+	gate := activation.GuardControl
+	if !p.dryRun {
+		latest := model.ActiveSitePromptGuardActivation()
+		if latest.Degraded {
+			if rejection := outcome.degradedSitePromptGuard(latest, call); rejection != nil {
+				outcome.guard = &promptGuardRejection{rejection: rejection, degraded: true}
+			}
+			return outcome
+		}
+		if activation.GuardControl.Err() != nil || latest.GuardControl.Err() != nil {
+			return outcome
+		}
+		current, gate = latest.Instance, latest.GuardControl
+	}
+	if started && !p.dryRun && !call.realtime && current == site {
+		p.reviewedGuard, p.guardGate = site, activation.GuardControl
+	}
+	if guard == nil {
+		return outcome
+	}
+	if !siteGuardIncludes(current, call.Group) {
+		return outcome
+	}
+	if current != site && current.ExecutionFingerprint() != site.ExecutionFingerprint() {
+		if gjson.GetBytes(current.Config, "promptGuardMode").Str != "blocking" {
+			return outcome
+		}
+		decision = service.PromptGuardResult{Code: service.PromptGuardUnavailable}
+	}
+	if rejection := outcome.recordPromptGuard(current, "", call.Stage, decision); rejection != nil {
+		outcome.guard = &promptGuardRejection{rejection: rejection, gate: gate, site: current}
+	}
+	return outcome
+}
+
+func (p *Plan) resolvePromptGuard(outcome *Outcome, call Call) {
+	candidate := outcome.guard
+	outcome.guard = nil
+	if call.selectedAudit && p.socketGuard != nil {
+		if p.socketGuard.applies(model.ActiveSitePromptGuardActivation(), call.Group) {
+			candidate = p.socketGuard
+		}
+		p.socketGuard = nil
+	}
+	if outcome.Rejected != nil || outcome.Failed != nil || candidate == nil ||
+		(!p.dryRun && candidate.gate != nil && candidate.gate.Err() != nil) {
+		return
+	}
+	if p.socketStage != "" && !call.selectedAudit && !call.Late {
+		baseModel := reasoning.ParseModelModifiers(call.Model).Base
+		if slices.ContainsFunc(p.instances, func(instance request_plugin_setting.Instance) bool {
+			return instance.Plugin == moderationPluginKey && !p.ingressRan[instance.ID] &&
+				(len(instance.Models) == 0 || slices.Contains(instance.Models, call.Model) || slices.Contains(instance.Models, baseModel))
+		}) {
+			p.socketGuard = candidate
+			return
+		}
+	}
+	outcome.rejectPromptGuard(candidate.rejection, call.Stage)
+}
+
+func (outcome *Outcome) degradedSitePromptGuard(activation model.SitePromptGuardActivation, call Call) *Rejection {
+	if outcome.Rejected != nil || outcome.Failed != nil || !activation.DegradedFor(call.Group) || call.User.ID <= 0 || call.Path == "/v1/moderations" {
+		return nil
+	}
+	instance := request_plugin_setting.Instance{ID: model.SitePromptGuardInstanceID, Name: "Prompt Guard"}
+	return outcome.recordPromptGuard(&instance, "", call.Stage, service.PromptGuardResult{Code: service.PromptGuardUnavailable})
+}
+
+func (p *Plan) runInstances(ctx context.Context, call Call, riskControl context.Context, siteGuardConfigured bool) Outcome {
 	outcome := Outcome{Body: call.Body, Headers: call.Headers}
-	for _, instance := range p.scope(call.Stage, call.Group, call.Model, call.Bound) {
+	for _, instance := range p.scopedInstances(call.Stage, call.Group, call.Model, call.Bound, p != nil && (p.dryRun || riskControl.Err() == nil)) {
+		if (call.deferAudit && instance.Plugin == moderationPluginKey) || (call.selectedAudit && instance.Plugin != moderationPluginKey) {
+			continue
+		}
+		liveModeration := instance.Plugin == moderationPluginKey && !p.dryRun
+		if liveModeration && riskControl.Err() != nil {
+			continue
+		}
 		if call.Stage == StageIngress {
-			if call.Late && p.ingressRan[instance.ID] {
+			if (call.Late || call.selectedAudit) && p.ingressRan[instance.ID] {
 				continue
 			}
 			if !call.Late {
@@ -314,17 +505,19 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 		}
 		plugin := p.plugins[instance.Plugin]
 		if plugin == nil {
-			// The node should run the plugin but did not load it: nothing can
-			// tell whether skipping it is safe.
 			loadErr := p.unavailable[instance.Plugin]
-			logUnavailable(instance, loadErr)
-			outcome.Steps = append(outcome.Steps, Step{
+			step := Step{
 				RequestPluginStep: relaycommon.RequestPluginStep{Instance: instance.ID, Name: instance.Name, Plugin: instance.Plugin, Stage: call.Stage, Action: "fail", Error: errorUnavailable},
 				Detail:            errorUnavailable + ": " + loadErr,
-			})
+			}
+			if instance.Plugin == moderationPluginKey && p.handleUnavailableModeration(&outcome, call, instance, &step, riskControl, siteGuardConfigured) {
+				continue
+			}
+			logUnavailable(instance, loadErr)
+			outcome.Steps = append(outcome.Steps, step)
 			outcome.Record = append(outcome.Record, relaycommon.RequestPluginRecord{Plugin: instance.Plugin, Name: map[string]string{"en": instance.Plugin}, Stage: call.Stage,
 				Rejected: &relaycommon.RequestPluginRejected{Code: string(types.ErrorCodeRequestPluginFailed)}})
-			outcome.Failed = &Failure{Instance: instance.ID, Class: errorUnavailable, Detail: errorUnavailable + ": " + loadErr}
+			outcome.Failed = &Failure{Instance: instance.ID, Class: errorUnavailable, Detail: step.Detail}
 			return outcome
 		}
 		step := Step{RequestPluginStep: relaycommon.RequestPluginStep{Instance: instance.ID, Name: instance.Name, Plugin: instance.Plugin, Version: plugin.Meta.Version, Stage: call.Stage}}
@@ -335,19 +528,62 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 			outcome.Record = append(outcome.Record, entry)
 			continue
 		}
-		audit := service.NewModerationAudit(ctx, plugin, instance, call.Stage, call.Model, call.User.ID)
-		if audit != nil && !audit.Sampled() {
+		callContext := ctx
+		var stopModeration func()
+		if liveModeration {
+			callContext, stopModeration = service.WithModerationRiskControl(ctx, riskControl)
+		}
+		var guard <-chan service.PromptGuardResult
+		if instance.Plugin == moderationPluginKey && call.Stage == StageIngress && !siteGuardConfigured {
+			guard = service.StartPromptGuard(callContext, plugin, instance, p.promptGuardInput(call, outcome.Body))
+		}
+		managedAudit := call.Stage == StageIngress && managedContentModeration(plugin)
+		runHook := !managedAudit || moderationAuditInScope(instance.Config, call.Stage, call.Path, call.Model)
+		var audit *service.ModerationAudit
+		if runHook {
+			audit = service.NewModerationAudit(callContext, plugin, instance, call.moderationAuditRequest(call.Stage))
+			if audit != nil && call.unreviewedTaskMedia {
+				audit.LimitInputCoverage()
+			}
+		}
+		if audit != nil && !audit.Sampled() && guard == nil {
+			if stopModeration != nil {
+				stopModeration()
+			}
 			continue
 		}
-		if audit != nil && audit.Observes() {
-			queueModerationIngress(audit, call, instance, plugin, outcome.Body)
-			step.Action = "continue"
-			outcome.Steps = append(outcome.Steps, step)
-			continue
-		}
+		var next change
+		var class string
+		var err error
 		started := time.Now()
-		next, class, err := p.runInstance(ctx, call, instance, plugin, outcome.Body, outcome.Headers, audit)
+		switch {
+		case !runHook || (audit != nil && !audit.Sampled()):
+			next.body = outcome.Body
+		case liveModeration && audit == nil && model.ModerationLogOnlyUser(call.User.ID):
+			next.body = outcome.Body
+		case audit != nil && audit.Observes() && !audit.PreparesObservation():
+			queueModerationIngress(audit, call, plugin, outcome.Body)
+			next.body = outcome.Body
+		default:
+			next, class, err = p.runInstance(callContext, call, instance, plugin, outcome.Body, outcome.Headers, audit)
+		}
 		step.DurationMS = time.Since(started).Milliseconds()
+		step.AuditFailure = next.auditFailure
+		var decision service.PromptGuardResult
+		if guard != nil {
+			decision = <-guard
+		}
+		if stopModeration != nil {
+			stopModeration()
+			if riskControl.Err() != nil {
+				continue
+			}
+		}
+		if guard != nil {
+			if rejection := outcome.recordPromptGuard(instance, plugin.Meta.Version, call.Stage, decision); rejection != nil && outcome.guard == nil {
+				outcome.guard = &promptGuardRejection{rejection: rejection, gate: riskControl}
+			}
+		}
 		for _, finding := range next.findings {
 			step.Findings = append(step.Findings, relaycommon.RequestPluginFinding{Rule: finding.Rule, Category: finding.Category, Count: finding.Count})
 		}
@@ -358,9 +594,8 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 				step.Detail += ": " + transformErr.Thrown
 			}
 			outcome.Steps = append(outcome.Steps, step)
-			// The host cannot tell whether skipping the instance is safe;
-			// an optional plugin says it is.
-			if !plugin.Meta.Optional {
+			auditCanContinue := managedAudit && !errors.Is(err, common.ErrRequestBodyTooLarge) && !moderationRejectsHookFailure(instance.Config, call.User.ID)
+			if !plugin.Meta.Optional && !auditCanContinue {
 				entry.Rejected = &relaycommon.RequestPluginRejected{Code: string(types.ErrorCodeRequestPluginFailed)}
 				outcome.Record = append(outcome.Record, entry)
 				outcome.Failed = &Failure{Instance: instance.ID, Class: class, Detail: step.Detail, tooLarge: errors.Is(err, common.ErrRequestBodyTooLarge)}
@@ -391,47 +626,116 @@ func (p *Plan) Run(ctx context.Context, call Call) Outcome {
 	return outcome
 }
 
+func (p *Plan) promptGuardInput(call Call, body []byte) service.PromptGuardInput {
+	if call.guardBody != nil {
+		body = call.guardBody
+	}
+	return service.PromptGuardInput{
+		ModerationAuditRequest: call.moderationAuditRequest(cmp.Or(p.socketStage, call.Stage)),
+		Format:                 call.Format, Path: call.Path, Body: body, Form: call.form != nil, WebSocket: p.socketStage != "" || call.realtime, Realtime: call.realtime,
+		PreDispatch: call.beforeDispatch, Provider: call.auditProvider, Username: call.User.Username, UserEmail: call.userEmail,
+	}
+}
+
+func (outcome *Outcome) recordPromptGuard(instance *request_plugin_setting.Instance, version, stage string, decision service.PromptGuardResult) *Rejection {
+	step := Step{RequestPluginStep: relaycommon.RequestPluginStep{Instance: instance.ID, Name: instance.Name, Plugin: service.PromptGuardEngine,
+		Version: version, Stage: stage, Action: "continue", DurationMS: decision.DurationMS}}
+	if decision.Category != "" {
+		step.Findings = []relaycommon.RequestPluginFinding{{Rule: decision.Category, Category: decision.Category, Count: 1}}
+	}
+	var rejection *Rejection
+	if decision.Code != "" {
+		step.Action, step.RuleID = "reject", decision.Code
+		rejection = &Rejection{Instance: instance.ID, Code: decision.Code, status: http.StatusServiceUnavailable, Message: "Prompt security audit is temporarily unavailable"}
+		if decision.Code == service.PromptGuardBlocked {
+			rejection.status, rejection.Message = http.StatusForbidden, "The prompt security audit rejected the request"
+		}
+	}
+	outcome.Steps = append(outcome.Steps, step)
+	return rejection
+}
+
+func (outcome *Outcome) rejectPromptGuard(rejection *Rejection, stage string) {
+	outcome.Rejected = rejection
+	outcome.Record = append(outcome.Record, relaycommon.RequestPluginRecord{Plugin: service.PromptGuardEngine,
+		Name: map[string]string{"en": "Prompt Guard"}, Stage: stage, Rejected: &relaycommon.RequestPluginRejected{Code: rejection.Code}})
+}
+
 // change is what one instance asked for, checked and ready to commit, with
 // its public record.
 type change struct {
-	body      []byte
-	headers   []requestpatch.Effect
-	reasoning *requestpatch.Effect
-	effects   int
-	findings  []jsplugin.TransformFinding
-	reject    *jsplugin.TransformResult
-	record    relaycommon.RequestPluginRecord
+	body         []byte
+	headers      []requestpatch.Effect
+	reasoning    *requestpatch.Effect
+	effects      int
+	findings     []jsplugin.TransformFinding
+	reject       *jsplugin.TransformResult
+	record       relaycommon.RequestPluginRecord
+	auditFailure string
 }
 
 // runInstance calls one instance on body and checks its effects. The error
 // class names the failure for the audit.
 func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plugin_setting.Instance, plugin *jsplugin.LoadedPlugin, body []byte, headers []requestpatch.Effect, audit *service.ModerationAudit) (change, string, error) {
 	view, media := body, []inlineMedia(nil)
-	if call.form == nil {
-		view, media = scanMedia(body)
+	moderationInput := call.Stage == StageIngress && instance.Plugin == moderationPluginKey && slices.Contains(plugin.Meta.RequiredCapabilities, jsplugin.CapabilityModerationInput)
+	if moderationInput && call.convertedAudit {
+		call.Format = string(types.RelayFormatOpenAIImage)
+	}
+	textEnvelope := moderationInput && jsplugin.IsModerationSystemOneInput(call.Format, call.Path)
+	projectedInput := moderationInput && slices.Contains(plugin.Meta.RequiredCapabilities, jsplugin.CapabilityModerationIngressView)
+	imageForm := projectedInput && call.form != nil && call.Format == "openai_image"
+	if (call.form == nil && !textEnvelope) || imageForm {
+		if projectedInput && call.form == nil {
+			view = jsplugin.ModerationIngressView(body, call.Format, gjson.GetBytes(instance.Config, "scope").Str == "all_user")
+		}
+		view, media = scanHookMedia(view, mediaViewPolicy{moderation: moderationInput, format: call.Format, imageForm: imageForm,
+			dialogue: moderationInput && len(jsplugin.ModerationDialogueFields(call.Format)) > 0})
+	}
+	attachments := newCallMedia(&p.media, view, media, call.form)
+	attachments.moderationInput = moderationInput
+	attachments.listed = textEnvelope && call.form == nil
+	if moderationInput {
+		attachments.moderationFormat = call.Format
+		if call.unreviewedTaskMedia {
+			attachments.attachments = append(attachments.attachments, jsplugin.Attachment{Kind: "other", Path: "/media"})
+		}
+	}
+	if audit != nil && audit.PreparesObservation() && slices.ContainsFunc(attachments.Attachments(), func(attachment jsplugin.Attachment) bool {
+		return attachment.Kind == "document" && attachment.Ref != ""
+	}) && queueModerationDocumentInput(ctx, audit, call, instance, plugin, body, attachments) {
+		return change{body: body}, "", nil
+	}
+	if moderationInput && p.submission != nil && call.Format == string(types.RelayFormatTask) && !textEnvelope {
+		p.submission.rememberReviewedTaskPrompt(instance.ID, attachments)
 	}
 	request := jsplugin.TransformRequest{Body: view, Summary: call.Summary, Form: call.form != nil}
 	if call.Stage == StageOutbound || call.Stage == StageEgress {
 		request.Headers = queuedHeaders(headers)
 	}
-	for index, item := range media {
-		entry := jsplugin.TransformMedia{Index: index, Path: item.path, MimeType: item.mime, Bytes: item.size()}
-		if call.Stage == StageOutbound {
-			entry.Width, entry.Height = item.dimensions()
+	if call.form == nil {
+		for index, item := range media {
+			entry := jsplugin.TransformMedia{Index: index, Path: item.path, MimeType: item.mime, Bytes: item.size()}
+			if call.Stage == StageOutbound {
+				entry.Width, entry.Height = item.dimensions()
+			}
+			request.Media = append(request.Media, entry)
 		}
-		request.Media = append(request.Media, entry)
 	}
 	hookCtx := ctx
+	var captureKeyword func(string, string)
+	var checkImageHistory func(context.Context, [][32]byte) bool
 	if call.Stage == StageIngress || call.Stage == StageEgress {
 		// They may reach the instance's own service, such as a moderation API.
 		fetcher := service.RequestPluginFetcher(plugin, instance.Config)
 		if audit != nil {
 			audit.ConfigureCapture(plugin, instance)
 			fetcher = audit.Fetcher(fetcher)
+			captureKeyword = audit.CaptureKeyword
+			checkImageHistory = audit.CheckImageHistory
 		}
 		hookCtx = jsplugin.WithFetcher(ctx, fetcher)
 	}
-	attachments := newCallMedia(&p.media, view, media, call.form)
 	result, err := plugin.CallTransform(hookCtx, jsplugin.TransformContext{
 		Stage:         call.Stage,
 		Format:        call.Format,
@@ -445,22 +749,35 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		Token:         call.Token,
 		Instance:      jsplugin.TransformInstance{ID: instance.ID, Name: instance.Name},
 		// Saving the instance validated its config and applied the defaults.
-		Config: instance.Config,
-		Media:  attachments,
+		Config:                 instance.Config,
+		Media:                  attachments,
+		ModerationKeyword:      captureKeyword,
+		ModerationImageHistory: checkImageHistory,
 	}, request)
+	var auditFailure string
 	if audit != nil {
-		if category, hit := audit.HistoryHit(); hit {
+		category, inputHash := audit.HistoryMatch()
+		historyHit := inputHash != ""
+		historyBlocks := historyHit && !audit.LogOnly()
+		if audit.SamplingSkipped() || (historyHit && !historyBlocks) {
+			result, err = jsplugin.TransformResult{Action: "continue"}, nil
+		} else if historyBlocks {
 			message := strings.TrimSpace(gjson.GetBytes(instance.Config, "blockMessage").Str)
 			if message == "" {
-				message = "The request was flagged by content moderation"
+				message = defaultModerationBlockMessage
 			}
+			message += "（hash: " + inputHash + "）"
 			result = jsplugin.TransformResult{Action: "reject", Code: "moderation.flagged", Message: message, RuleID: category}
 			if category != "" {
 				result.Findings = []jsplugin.TransformFinding{{Rule: category, Category: category, Count: 1}}
 			}
 			err = nil
 		}
-		audit.Record(result.Action, result.Code, result.RuleID, err != nil, len(result.Notice) > 0)
+		audit.Record(ctx, result.Action, result.Code, result.RuleID, err != nil, result.Notice, result.Findings)
+		auditFailure = audit.FailureClass()
+		if audit.LogOnly() || (audit.PreparesObservation() && !historyBlocks) {
+			return change{body: body, auditFailure: auditFailure}, "", nil
+		}
 	}
 	if err != nil {
 		class := jsplugin.TransformErrorFailed
@@ -468,10 +785,10 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 		if errors.As(err, &transformErr) {
 			class = transformErr.Class
 		}
-		return change{}, class, err
+		return change{auditFailure: auditFailure}, class, err
 	}
 
-	next := change{body: body, findings: result.Findings}
+	next := change{body: body, findings: result.Findings, auditFailure: auditFailure}
 	for _, finding := range result.Findings {
 		next.record.Findings = append(next.record.Findings, relaycommon.RequestPluginCount{Category: finding.Category, Count: finding.Count})
 	}
@@ -485,6 +802,9 @@ func (p *Plan) runInstance(ctx context.Context, call Call, instance *request_plu
 	}
 	if len(result.Effects) == 0 {
 		return next, "", nil
+	}
+	if call.selectedAudit {
+		return change{}, errorInvalidEffect, errors.New("selected group moderation cannot modify the request")
 	}
 	// Decoding refuses an effect the stage does not allow.
 	effects, err := requestpatch.DecodeTransformEffects(result.Effects, stageEffects[call.Stage]...)

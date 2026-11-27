@@ -26,6 +26,7 @@ import {
   ArrowDown,
   KeyRound,
   ShieldAlert,
+  ShieldCheck,
   Link2,
   CreditCard,
 } from 'lucide-react'
@@ -50,6 +51,7 @@ import type { AdminUserManageAction } from '@/features/auth/secure-verification'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { manageUser, resetUserPasskey, resetUserTwoFA } from '../api'
 import {
@@ -61,6 +63,7 @@ import {
 import { getUserActionMessage } from '../lib'
 import type { User } from '../types'
 import { UserBindingDialog } from './dialogs/user-binding-dialog'
+import { UserModerationSuspensionDialog } from './dialogs/user-moderation-suspension-dialog'
 import { useUsers } from './users-provider'
 
 const MANAGE_ACTION_TITLES: Record<AdminUserManageAction, string> = {
@@ -88,6 +91,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
   const [subscriptionsDialogOpen, setSubscriptionsDialogOpen] = useState(false)
+  const [moderationSuspensionOpen, setModerationSuspensionOpen] =
+    useState(false)
+  const isRootOperator = useAuthStore(
+    (state) => state.auth.user?.role === USER_ROLE.ROOT
+  )
 
   const handleEdit = () => {
     setCurrentRow(user)
@@ -233,6 +241,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
         )}
 
+        {isRootOperator && isDisabled && !isAdmin && (
+          <DropdownMenuItem onClick={() => setModerationSuspensionOpen(true)}>
+            {t('Release moderation suspension')}
+            <DropdownMenuShortcut>
+              <ShieldCheck size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
         {isAdmin && !isRoot && (
           <DropdownMenuItem onClick={() => handleManage('demote')}>
             {t('Demote')}
@@ -316,6 +333,14 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuShortcut>
         </DropdownMenuItem>
       </DataTableRowActionMenu>
+
+      {moderationSuspensionOpen && isRootOperator && isDisabled && !isAdmin && (
+        <UserModerationSuspensionDialog
+          key={user.id}
+          user={user}
+          onClose={() => setModerationSuspensionOpen(false)}
+        />
+      )}
 
       <ConfirmDialog
         open={resetPasskeyOpen && !verificationActive}

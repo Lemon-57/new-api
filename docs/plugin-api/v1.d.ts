@@ -1,6 +1,6 @@
 export type JSONValue = null | boolean | number | string | readonly JSONValue[] | {readonly [key: string]: JSONValue};
-/** moderation-audit@1 is reserved for the built-in content-moderation plugin. */
-export type HostCapability = "json-clone@1" | "submit-sse-delta@1" | "json-order@1" | "duration-auto@1" | "moderation-audit@1";
+/** The moderation capabilities are reserved for the built-in content-moderation plugin. */
+export type HostCapability = "json-clone@1" | "submit-sse-delta@1" | "json-order@1" | "duration-auto@1" | "moderation-audit@1" | "moderation-input@1" | "moderation-base-url@1" | "moderation-proxy-ref@1" | "moderation-ingress-view@1" | "moderation-prepared-input@1";
 /** Kinds of upstream a driver can address: the vendor API itself, or another New API gateway with the same plugin installed. */
 export type UpstreamKind = "vendor" | "new_api";
 /** Host-injected on every driver hook context. With "new_api" the driver uses its own native-route prefix and the host already set Bearer credentials. */
@@ -25,6 +25,14 @@ export interface HostUtils {
   volcSignV4(request: {method: string; url: string; headers?: Record<string, string>; body?: string; accessKey: string; secretKey: string; region?: string; service?: string; timestamp?: number}): Record<string, string>;
   /** Synchronous request. Driver hooks address the channel Base URL host or allowedHosts, read-only outside login, refresh, revoke, exchangeKey and scheduled. ingress, egress, reply and report address allowedHosts and the hosts of the instance's url config values, and may POST. At most 4 per hook call, 15 s each, 30 s in total, 1 MiB per body; redirects are returned, not followed. In a stage hook, each JSON string value of body that equals a "[media:N]" ref of the call is sent as that file's data URL, streamed from the request: at most 8 refs and 32 MiB of file data per body. */
   fetch(request: FetchRequest): FetchResponse;
+  /** moderation-input@1 content moderation ingress only: check a complete, ordered image-only input that cannot be sent to the provider. One local lookup per call; the host handles a match without revealing the hash. Not available on older hosts. */
+  moderationImageHistory?(images: readonly string[]): boolean;
+  matchModerationKeyword?(text: string): boolean;
+  moderationModelInScope?(): boolean;
+  /** moderation-input@1 content moderation ingress only: System One audit text from the hook's JSON view in wire order. Not available on older hosts. */
+  moderationSystemOneText?(): string;
+  /** moderation-input@1 content moderation ingress only: prepare normalized text for a 12,000-code-point audit. The bounded prefix can seed history when no attachments were missed. Not available on older hosts. */
+  prepareModerationText?(text: string): {text: string; truncated: boolean};
   /** new-api only: outbound hooks only, runs the new-api channel parameter override language on body, with conditions reading ctx. A return_error operation comes back as reject. On a host without it, it is missing or throws "utils.paramOverride is not available on this host". */
   paramOverride?(body: Readonly<Record<string, JSONValue>>, override: Readonly<Record<string, JSONValue>>): {body: Record<string, JSONValue>; headers?: {set?: Record<string, string>; remove?: string[]}} | {reject: {code: string; message: string}};
   /** Stage hooks only: the request's files in body order, then the file parts of a form body. The host never downloads a file the request only names. */
@@ -44,9 +52,9 @@ export interface MediaInfo {kind: AttachmentKind; mime: string; size: number; fi
 /** unsupported: a type without text, such as an image. no_text: no text in the file, such as a scanned PDF. too_large: a PDF or DOCX file over 10 MiB or over 3 s to read. unreadable: damaged, binary or encrypted. limit: the request's 524288 UTF-16 code units of attachment text are used up. busy: no turn among the two PDF or DOCX files read at a time within 5 s. */
 export type MediaTextUnchecked = "unsupported" | "no_text" | "too_large" | "unreadable" | "limit" | "busy";
 /** How ctx.config and validateConfig read a property of format "keywords": the number of distinct non-empty trimmed lines and the UTF-16 length of the longest. The list itself stays in the host; see utils.keywords. */
-export interface KeywordsSummary {count: number; longest: number}
+export interface KeywordsSummary {count: number; longest: number; caseInsensitiveCount?: number; longestCodePoints?: number}
 /** POST and body are available only in login, refresh, revoke, exchangeKey, scheduled, ingress, egress, reply and report, which always verify TLS. body is at most 1 MiB. */
-export interface FetchRequest {url: string; method?: "GET" | "HEAD" | "POST"; headers?: Record<string, string>; body?: string; responseType?: "json" | "bytes"}
+export interface FetchRequest {url: string; method?: "GET" | "HEAD" | "POST"; headers?: Record<string, string>; body?: string; responseType?: "json" | "bytes"; /** moderation-input@1 ingress only: ordered candidates for distinct image selection and local sampling and risk hashes; the list is not sent to the endpoint. */ moderationImages?: readonly string[]; /** moderation-input@1 ingress only: incomplete coverage cannot seed or reuse a risk hash. */ moderationIncomplete?: boolean}
 /** headers holds the first value of each header under its canonical name; body is parsed JSON when the response parses, otherwise text, and "" for HEAD; with responseType "bytes" it is an ArrayBuffer of the response bytes. */
 export interface FetchResponse {status: number; headers: Record<string, string>; body: JSONValue | string | ArrayBuffer}
 declare global {const utils: HostUtils;}
@@ -251,7 +259,7 @@ export interface TransformContext {stage: TransformStage | "reply" | "report"; /
 /** An inline image of req.body, which holds "[media:<index>]" in its place. path is its JSON Pointer; bytes is its decoded size; width and height are given at outbound only. */
 export interface TransformMedia {index: number; path: string; mimeType: string; bytes: number; width?: number; height?: number}
 /** headers: outbound and egress, the headers earlier instances of the attempt set with header.patch. summary: request only; reasoningEffort is "" when the client and the model modifiers set none. form: ingress, set when body is the text fields of a multipart form body, each a string or, for a repeated field, an array of strings; its only effects are json.patch replace operations that set a field to a string, and media.text, which leaves a form file as it is. */
-export interface TransformRequest {body: JSONValue; headers?: Readonly<Record<string, string>>; media?: readonly TransformMedia[]; summary?: {messageCount: number; toolCount: number; lastUserTextLength: number; totalTextLength: number; hasImages: boolean; reasoningEffort: string}; form?: true}
+export interface TransformRequest {body: JSONValue; headers?: Readonly<Record<string, string>>; media?: readonly TransformMedia[]; summary?: {messageCount: number; toolCount: number; lastUserTextLength: number; totalTextLength: number; hasImages: boolean; reasoningEffort: string}; form?: true; /** moderation-prepared-input@1 ingress only; replaces the large JS body and limits utils.attachments to the selected input. */ moderationInput?: Readonly<{selected: boolean; text: string; keywordText: string}>}
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 /** ingress: json.patch, keeping model and stream, and media.text. request: reasoning.set. outbound: json.patch (keeping the billing members), header.patch, media.reencode and media.text. egress: none. */
 export type TransformEffect =

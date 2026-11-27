@@ -1,6 +1,7 @@
 package request_plugin_setting
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"sync"
 
@@ -10,6 +11,13 @@ import (
 
 // InstancesOption is the option key of the instance list.
 const InstancesOption = "request_plugin_setting.instances"
+
+func ModerationBanWindowHours(configured int) int {
+	if configured <= 0 {
+		return 30 * 24
+	}
+	return min(configured, 365*24)
+}
 
 // Instance is one configured use of a request plugin. Global instances run
 // on every request, group instances on the requests of their groups, and a
@@ -26,6 +34,20 @@ type Instance struct {
 	Groups  []string        `json:"groups"`
 	Models  []string        `json:"models"`
 	Config  json.RawMessage `json:"config"`
+}
+
+func (instance Instance) ExecutionFingerprint() [sha256.Size]byte {
+	scope, _ := common.Marshal(struct {
+		Plugin          string
+		Enabled, Global bool
+		Groups          []string `json:",omitempty"`
+		Models          []string `json:",omitempty"`
+	}{instance.Plugin, instance.Enabled, instance.Global, instance.Groups, instance.Models})
+	digest := sha256.New()
+	_, _ = digest.Write(scope)
+	_, _ = digest.Write([]byte{0})
+	_, _ = digest.Write(instance.Config)
+	return [sha256.Size]byte(digest.Sum(nil))
 }
 
 // Instances is the stored instance list. Every load replaces the whole list

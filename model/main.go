@@ -339,7 +339,7 @@ func migrateDB() error {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
 	}
 
-	err := DB.AutoMigrate(
+	models := []any{
 		&Channel{},
 		&Token{},
 		&User{},
@@ -357,9 +357,6 @@ func migrateDB() error {
 		&QuotaData{},
 		&Task{},
 		&TaskPlugin{},
-		&ContentModerationAudit{},
-		&ContentModerationIncident{},
-		&ContentModerationSuspension{},
 		&Model{},
 		&Vendor{},
 		&PrefillGroup{},
@@ -379,8 +376,8 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
-	)
-	if err != nil {
+	}
+	if err := DB.AutoMigrate(append(models, moderationSchemaModels()...)...); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {

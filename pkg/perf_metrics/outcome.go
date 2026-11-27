@@ -94,6 +94,9 @@ func rootAPIError(apiErr *types.NewAPIError) *types.NewAPIError {
 
 func classifyFailure(local bool, code, errorType string, status int) Outcome {
 	code, errorType = strings.ToLower(code), strings.ToLower(errorType)
+	if !local && code == "cyber_policy" {
+		return OutcomeIgnored
+	}
 	if local {
 		if strings.HasPrefix(code, "violation_fee.") {
 			return OutcomeIgnored

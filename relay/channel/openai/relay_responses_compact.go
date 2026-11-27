@@ -19,6 +19,9 @@ func OaiResponsesCompactionHandler(c *gin.Context, resp *http.Response) (*dto.Us
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
+	if cyberPolicy := service.ParseUpstreamCyberPolicy(responseBody, resp.StatusCode); cyberPolicy != nil {
+		return nil, cyberPolicy
+	}
 
 	var compactResp dto.OpenAIResponsesCompactionResponse
 	if err := common.Unmarshal(responseBody, &compactResp); err != nil {

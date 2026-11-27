@@ -1787,6 +1787,28 @@ func TestTaskAdaptorBuildSubmitReceivesMappedUpstreamModel(t *testing.T) {
 	assert.Equal(t, "declared-model", decoded["model"])
 }
 
+func TestGeminiOmniModerationProjectsEverySubmittedFrame(t *testing.T) {
+	plugin, found := pluginruntime.DefaultRegistry.Generation().Get("vertex-ai")
+	require.True(t, found)
+	const prompt = "Move from the first garden frame to the last"
+	const first = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEElEQVR4nGJiOMEACAAA//8BnADLTTGkbgAAAABJRU5ErkJggg=="
+	const last = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEElEQVR4nGJiYDgBCAAA//8A1ADLrD8BVgAAAABJRU5ErkJggg=="
+	descriptor, err := New(plugin).requestDescriptor(t.Context(), "buildSubmitRequest", map[string]any{
+		"model": "gemini-omni-1.2-flash", "upstreamModel": "gemini-omni-1.2-flash", "baseUrl": "https://example.invalid",
+		"auth": map[string]string{"projectId": "test-project"}, "authHeader": "Bearer fixture",
+		"requestBody": map[string]any{"prompt": prompt, "images": []string{first, last}, "metadata": map[string]string{"negativePrompt": "not submitted"}},
+	})
+	require.NoError(t, err)
+	wire, err := common.Marshal(descriptor.Body)
+	require.NoError(t, err)
+	review := googleVideoModerationInput("vertex-ai", wire, descriptor.URL)
+	require.NotNil(t, review)
+	assert.Equal(t, prompt, review.Prompt)
+	assert.Equal(t, []string{first, last}, review.Images)
+	assert.Empty(t, review.NegativePrompt)
+	assert.False(t, review.UncheckedMedia)
+}
+
 // Polling has no relay info, so query hooks can only branch on the model when
 // the host forwards the persisted task identities from the fetch body.
 func TestTaskAdaptorFetchTaskExposesModelIdentities(t *testing.T) {

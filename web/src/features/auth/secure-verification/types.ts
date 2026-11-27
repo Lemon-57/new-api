@@ -26,6 +26,14 @@ export type VerificationMethod =
   | 'session'
 export type SecurityProofScope =
   | 'channel.key.read'
+  | 'prompt_audit.input.read'
+  | 'moderation.risk_hashes.clear'
+  | 'moderation.allowlist.update'
+  | 'moderation.cyber_session.update'
+  | 'moderation.provider_keys.update'
+  | 'moderation.mail_templates.update'
+  | 'moderation.suspension.release'
+  | 'moderation.prompt_guard.update'
   | 'passkey.register'
   | 'passkey.delete'
   | '2fa.setup'
@@ -52,6 +60,50 @@ export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
 export type VerificationOperation =
   | { scope: 'channel.key.read'; context: { channel_id: number } }
+  | { scope: 'prompt_audit.input.read'; context: { audit_id: number } }
+  | {
+      scope: 'moderation.suspension.release'
+      context: { user_id: number; audit_id: number }
+    }
+  | {
+      scope: 'moderation.prompt_guard.update'
+      context: { expected_config_version: number; policy_digest: string }
+    }
+  | {
+      scope: 'moderation.mail_templates.update'
+      context: {
+        expected_config_version: number
+        event: string
+        locale: string
+        template_digest: string
+      }
+    }
+  | {
+      scope: 'moderation.provider_keys.update'
+      context: {
+        expected_config_version: number
+        instance_id: string
+        engine: 'openai' | 'typesafe'
+        mode: 'append' | 'replace' | 'clear'
+        key_digest: string
+        delete_hashes: string[]
+      }
+    }
+  | {
+      scope: 'moderation.cyber_session.update'
+      context: {
+        expected_config_version: number
+        enabled: boolean
+        ttl_seconds: number
+      }
+    }
+  | {
+      scope: 'moderation.allowlist.update'
+      context: {
+        expected_config_version: number
+        risk_control_log_only_user_ids: number[]
+      }
+    }
   | {
       scope: 'account.binding.bind'
       context: { provider: string; email?: string; code?: string }
@@ -92,6 +144,12 @@ export type VerificationOperation =
       scope: Exclude<
         SecurityProofScope,
         | 'channel.key.read'
+        | 'prompt_audit.input.read'
+        | 'moderation.allowlist.update'
+        | 'moderation.cyber_session.update'
+        | 'moderation.provider_keys.update'
+        | 'moderation.mail_templates.update'
+        | 'moderation.prompt_guard.update'
         | 'account.binding.bind'
         | 'account.binding.unbind'
         | 'access_token.generate'

@@ -217,30 +217,231 @@ export async function listRequestPluginOptions() {
   return requireSuccess(response.data).filter((option) => option.transform)
 }
 
-export async function listRequestPluginInstances() {
-  const response = await api.get<
-    ApiResponse<{ instances: RequestPluginInstance[] | null }>
-  >('/api/request_plugin/instances')
-  return requireSuccess(response.data).instances ?? []
+export type RequestPluginConfig = {
+  instances: RequestPluginInstance[]
+  config_version?: number
+  risk_control_enabled?: boolean
+  site_prompt_guard_configured?: boolean
 }
 
-/** Replaces the whole list; its order is the order instances run in. */
-export async function saveRequestPluginInstances(
+export async function listRequestPluginInstances(): Promise<RequestPluginConfig> {
+  const response = await api.get<ApiResponse<RequestPluginConfig>>(
+    '/api/request_plugin/instances'
+  )
+  const config = requireSuccess(response.data)
+  return { ...config, instances: config.instances ?? [] }
+}
+
+export type ModerationProxyOption = {
+  id: string
+  name: string
+  in_use: boolean
+}
+
+export type ModerationProxyCatalog = {
+  proxies: ModerationProxyOption[]
+  config_version: number
+}
+
+export const MODERATION_PROXY_QUERY_KEY = ['moderation-proxies'] as const
+
+export async function listModerationProxies(signal?: AbortSignal) {
+  const response = await api.get<ApiResponse<ModerationProxyCatalog>>(
+    '/api/request_plugin/moderation/proxies',
+    { signal }
+  )
+  return requireSuccess(response.data)
+}
+
+export async function saveModerationProxies(request: {
+  expected_config_version: number
+  proxies: {
+    id?: string
+    name: string
+    url?: string
+  }[]
+}) {
+  const response = await api.put<ApiResponse<ModerationProxyCatalog>>(
+    '/api/request_plugin/moderation/proxies',
+    request,
+    mutationConfig
+  )
+  return requireSuccess(response.data)
+}
+
+export type RequestPluginConfigUpdate = {
   instances: RequestPluginInstance[]
-) {
+  expected_config_version: number
+  confirm_prompt_guard_blocking?: boolean
+}
+
+export async function saveRequestPluginInstances(
+  request: RequestPluginConfigUpdate
+): Promise<RequestPluginConfig> {
+  const response = await api.put<ApiResponse<RequestPluginConfig>>(
+    '/api/request_plugin/instances',
+    request,
+    mutationConfig
+  )
+  return requireSuccess(response.data)
+}
+
+export type ModerationRiskControlUpdate = {
+  risk_control_enabled: boolean
+  expected_config_version: number
+  confirm_prompt_guard_blocking?: boolean
+}
+
+export async function saveModerationRiskControl(
+  request: ModerationRiskControlUpdate
+): Promise<{ config_version: number; risk_control_enabled: boolean }> {
   const response = await api.put<
-    ApiResponse<{ instances: RequestPluginInstance[] | null }>
-  >('/api/request_plugin/instances', { instances }, mutationConfig)
-  return requireSuccess(response.data).instances ?? []
+    ApiResponse<{ config_version: number; risk_control_enabled: boolean }>
+  >('/api/request_plugin/moderation/risk-control', request, mutationConfig)
+  return requireSuccess(response.data)
+}
+
+export type ModerationAllowlistUpdate = {
+  expected_config_version: number
+  risk_control_log_only_user_ids: number[]
+}
+
+export type ModerationProviderEngine = 'openai' | 'typesafe'
+
+export type ModerationProviderKeyUpdate = {
+  instance_id: string
+  expected_config_version: number
+  engine: ModerationProviderEngine
+  mode: 'append' | 'replace' | 'clear'
+  keys: string[]
+  delete_hashes: string[]
+}
+
+export type ModerationProviderKeyDirectory = {
+  config_version: number
+  engines: Record<
+    ModerationProviderEngine,
+    {
+      keys: { fingerprint: string; masked: string }[]
+      locked: boolean
+    }
+  >
+}
+
+export async function listModerationProviderKeys(
+  instanceId: string,
+  signal?: AbortSignal
+): Promise<ModerationProviderKeyDirectory> {
+  const response = await api.get<ApiResponse<ModerationProviderKeyDirectory>>(
+    '/api/request_plugin/moderation/keys',
+    { params: { instance_id: instanceId }, signal }
+  )
+  return requireSuccess(response.data)
+}
+
+export async function saveModerationProviderKeys(
+  request: ModerationProviderKeyUpdate,
+  proof: string
+): Promise<ModerationProviderKeyDirectory> {
+  const response = await api.put<ApiResponse<ModerationProviderKeyDirectory>>(
+    '/api/request_plugin/moderation/keys',
+    request,
+    {
+      ...mutationConfig,
+      headers: { 'X-Security-Proof': proof },
+      singleUseAuthorization: true,
+    }
+  )
+  return requireSuccess(response.data)
+}
+
+export type CyberSessionPolicyUpdate = {
+  expected_config_version: number
+  enabled: boolean
+  ttl_seconds: number
+}
+
+type SavedCyberSessionPolicy = {
+  config_version: number
+  enabled: boolean
+  ttl_seconds: number
+}
+
+export type CyberSessionPolicy = SavedCyberSessionPolicy & {
+  max_ttl_seconds: number
+  legacy_instance_settings: boolean
+  cache_configured: boolean
+}
+
+export async function getCyberSessionPolicy(
+  signal?: AbortSignal
+): Promise<CyberSessionPolicy> {
+  const response = await api.get<ApiResponse<CyberSessionPolicy>>(
+    '/api/request_plugin/moderation/cyber-session',
+    { signal }
+  )
+  return requireSuccess(response.data)
+}
+
+export async function saveCyberSessionPolicy(
+  request: CyberSessionPolicyUpdate,
+  proof: string
+): Promise<SavedCyberSessionPolicy> {
+  const response = await api.put<ApiResponse<SavedCyberSessionPolicy>>(
+    '/api/request_plugin/moderation/cyber-session',
+    request,
+    {
+      ...mutationConfig,
+      headers: { 'X-Security-Proof': proof },
+      singleUseAuthorization: true,
+    }
+  )
+  return requireSuccess(response.data)
+}
+
+type ModerationAllowlistSaved = {
+  config_version: number
+  risk_control_log_only_user_ids: number[]
+}
+
+export type ModerationAllowlist = ModerationAllowlistSaved & {
+  users: { id: number; email?: string; username: string }[]
+}
+
+export async function listModerationAllowlist(
+  signal?: AbortSignal
+): Promise<ModerationAllowlist> {
+  const response = await api.get<ApiResponse<ModerationAllowlist>>(
+    '/api/request_plugin/moderation/allowlist',
+    { signal }
+  )
+  return requireSuccess(response.data)
+}
+
+export async function saveModerationAllowlist(
+  request: ModerationAllowlistUpdate,
+  proof: string
+): Promise<ModerationAllowlistSaved> {
+  const response = await api.put<ApiResponse<ModerationAllowlistSaved>>(
+    '/api/request_plugin/moderation/allowlist',
+    request,
+    {
+      ...mutationConfig,
+      headers: { 'X-Security-Proof': proof },
+      singleUseAuthorization: true,
+    }
+  )
+  return requireSuccess(response.data)
 }
 
 export async function dryRunRequestPlugins(
-  request: RequestPluginDryRunRequest
+  request: RequestPluginDryRunRequest,
+  signal?: AbortSignal
 ) {
   const response = await api.post<ApiResponse<RequestPluginDryRunResult>>(
     '/api/request_plugin/dry_run',
     request,
-    mutationConfig
+    { ...mutationConfig, signal }
   )
   return requireSuccess(response.data)
 }

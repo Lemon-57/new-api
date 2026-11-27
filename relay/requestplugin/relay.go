@@ -3,6 +3,7 @@ package requestplugin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,9 +18,11 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
@@ -48,9 +51,13 @@ func planOf(c *gin.Context) *Plan {
 func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
 	plan := NewPlan()
 	if plan == nil {
+		if c.Request.Header.Get(service.PromptGuardProofHeader) != "" && service.ConsumePromptGuardProof(c.Request, readCyberSessionBody(c)) && c.GetInt("id") > 0 && c.GetInt("token_id") > 0 {
+			c.Set(planContextKey, &Plan{internalAudit: true})
+		}
+		c.Request.Header.Del(service.PromptGuardProofHeader)
 		return nil, nil, nil
 	}
-	_, steps, record, apiErr := plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	_, steps, record, apiErr := plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel), SelectedModerationProvider(c))
 	return steps, record, apiErr
 }
 
@@ -67,33 +74,62 @@ func SubmitIngress(c *gin.Context, format types.RelayFormat, model string) (bool
 	if plan == nil {
 		return false, nil, nil, nil
 	}
-	plan.submission = &submission{format: string(format)}
-	return plan.ingress(c, format, model)
+	plan.submission = &submission{format: string(format), convertedModeration: plan.usesConvertedTaskModeration(c)}
+	return plan.ingress(c, format, model, SelectedModerationProvider(c))
 }
 
-func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, modelName, auditProvider string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
 	c.Set(planContextKey, p)
 	group := requestGroup(c)
-	p.capture(c, group, model, nil)
-	if len(p.scope(StageIngress, group, model, nil)) == 0 {
+	p.capture(c, group, modelName, nil)
+	hasSystemOneProof := format == types.RelayFormatTask && c.Request.Header.Get(service.ModerationSystemOneProofHeader) != ""
+	hasPromptGuardProof := c.Request.Header.Get(service.PromptGuardProofHeader) != ""
+	_, siteCyberConfigured := model.ActiveCyberSessionPolicy()
+	deferCyber := HTTPCyberAdmissionFormat(c) != "" || p.socketStage != ""
+	var auditBindings []string
+	if group != "auto" {
+		settings, _ := common.GetContextKeyType[relaydto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+		for _, id := range settings.RequestPlugins {
+			if slices.ContainsFunc(p.instances, func(instance request_plugin_setting.Instance) bool {
+				return instance.ID == id && instance.Plugin == moderationPluginKey
+			}) {
+				auditBindings = append(auditBindings, id)
+			}
+		}
+	}
+	if len(p.scope(StageIngress, group, modelName, auditBindings)) == 0 && !p.siteGuardApplies(group) && !hasSystemOneProof && !hasPromptGuardProof &&
+		(deferCyber || siteCyberConfigured || common.ModerationRedisClient() == nil || !slices.ContainsFunc(p.scopedInstances(StageIngress, group, modelName, nil, true), p.usesCyberSessionBlocking)) {
 		return false, nil, nil, nil
 	}
 	read := readStageBody(c)
+	p.internalAudit = consumeInternalModerationProof(c, format, read.raw)
 	user, token := requester(c)
 	outcome := p.Run(c.Request.Context(), Call{
-		Stage:  StageIngress,
-		Format: string(format),
-		Path:   c.Request.URL.Path,
-		Model:  model,
-		Group:  group,
-		User:   user,
-		Token:  token,
-		Body:   read.body,
-		form:   read.form,
+		Stage:          StageIngress,
+		Format:         string(format),
+		Path:           c.Request.URL.Path,
+		Route:          c.FullPath(),
+		Model:          modelName,
+		Group:          group,
+		Bound:          auditBindings,
+		User:           user,
+		Token:          token,
+		Body:           read.body,
+		form:           read.form,
+		userEmail:      common.GetContextKeyString(c, constant.ContextKeyUserEmail),
+		auditProvider:  auditProvider,
+		auditChannelID: common.GetContextKeyInt(c, constant.ContextKeyChannelId),
+		beforeDispatch: true,
+		deferAudit:     group == "auto" || (p.submission != nil && p.submission.convertedModeration),
 	})
 	steps := auditSteps(outcome)
 	if apiErr := settle(c, outcome); apiErr != nil {
 		return false, steps, outcome.Record, apiErr
+	}
+	if !deferCyber {
+		if apiErr := p.checkCyberSession(c, format, service.ModerationAuditRequest{Model: modelName, Group: group, UserID: user.ID, Token: token}, outcome.Body, nil); apiErr != nil {
+			return false, steps, outcome.Record, apiErr
+		}
 	}
 	if read.body == nil || bytes.Equal(outcome.Body, read.body) {
 		return false, steps, outcome.Record, nil
@@ -102,6 +138,88 @@ func (p *Plan) ingress(c *gin.Context, format types.RelayFormat, model string) (
 		return false, steps, outcome.Record, storeBodyError(err)
 	}
 	return true, steps, outcome.Record, nil
+}
+
+func consumeInternalModerationProof(console *gin.Context, format types.RelayFormat, raw []byte) bool {
+	valid := false
+	if format == types.RelayFormatTask && console.Request.Header.Get(service.ModerationSystemOneProofHeader) != "" {
+		valid = service.ConsumeSystemOneAuditProof(console.Request, raw)
+	}
+	if console.Request.Header.Get(service.PromptGuardProofHeader) != "" {
+		valid = service.ConsumePromptGuardProof(console.Request, raw) || valid
+	}
+	return valid && console.GetInt("id") > 0 && console.GetInt("token_id") > 0
+}
+
+func CheckSitePromptGuardActivation(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	activation := model.ActiveSitePromptGuardActivation()
+	if !activation.Degraded {
+		return nil
+	}
+	if plan := planOf(c); plan != nil && plan.internalAudit {
+		return nil
+	}
+	user, _ := requester(c)
+	var outcome Outcome
+	if rejection := outcome.degradedSitePromptGuard(activation, Call{Stage: StageIngress, Path: c.Request.URL.Path, Group: requestGroup(c), User: user}); rejection != nil {
+		outcome.rejectPromptGuard(rejection, StageIngress)
+	}
+	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
+	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
+	return settle(c, outcome)
+}
+
+func CheckSelectedGroupModeration(c *gin.Context, info *relaycommon.RelayInfo, beforeBilling bool) *types.NewAPIError {
+	if info.RelayFormat == types.RelayFormatOpenAIRealtime {
+		return CheckSitePromptGuardActivation(c, info)
+	}
+	return checkGroupModeration(c, info, true, beforeBilling)
+}
+
+func CheckUnroutedModeration(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	return checkGroupModeration(c, info, false, true)
+}
+
+func checkGroupModeration(c *gin.Context, info *relaycommon.RelayInfo, selectedChannel, beforeBilling bool) *types.NewAPIError {
+	plan := planOf(c)
+	if plan == nil {
+		plan = NewPlan()
+		if plan == nil {
+			return nil
+		}
+		plan.socketStage = c.GetString(socketAuditStageKey)
+		c.Set(planContextKey, plan)
+	}
+	if plan.internalAudit {
+		return nil
+	}
+	call := attemptCall(c, info)
+	call.Stage, call.Format, call.beforeDispatch, call.selectedAudit = StageIngress, string(info.RelayFormat), beforeBilling, true
+	if !selectedChannel {
+		call.Group = common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+		call.Channel, call.Bound, call.UpstreamModel = nil, nil, ""
+		call.auditProvider = ""
+	} else if channelID := common.GetContextKeyInt(c, constant.ContextKeyChannelId); channelID > 0 {
+		call.Channel = &jsplugin.TransformChannel{ID: channelID, Type: common.GetContextKeyInt(c, constant.ContextKeyChannelType)}
+		settings, _ := common.GetContextKeyType[relaydto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+		call.Bound = settings.RequestPlugins
+	}
+	if plan.socketGuard == nil && !plan.pendingSiteGuard(model.ActiveSitePromptGuardActivation(), call.Group) &&
+		!slices.ContainsFunc(plan.scope(StageIngress, call.Group, call.Model, call.Bound), func(instance *request_plugin_setting.Instance) bool {
+			return instance.Plugin == moderationPluginKey && !plan.ingressRan[instance.ID]
+		}) {
+		return nil
+	}
+	read := readStageBody(c)
+	if consumeInternalModerationProof(c, info.RelayFormat, read.raw) {
+		plan.internalAudit = true
+		return nil
+	}
+	call.Body, call.form = read.body, read.form
+	outcome := plan.Run(c.Request.Context(), call)
+	info.RequestPluginSteps = append(info.RequestPluginSteps, auditSteps(outcome)...)
+	info.RequestPluginRecord = append(info.RequestPluginRecord, outcome.Record...)
+	return settle(c, outcome)
 }
 
 // submission is the state of a task or Midjourney submission.
@@ -114,7 +232,10 @@ type submission struct {
 	base []byte
 	// stored is set once the task is stored: it reports at its final state,
 	// not at submit.
-	stored bool
+	stored              bool
+	convertedModeration bool
+	convertedReview     convertedTaskReview
+	reviewedTaskPrompts map[string][sha256.Size]byte
 }
 
 // TaskAttempt runs the late ingress hooks of a task or Midjourney
@@ -126,22 +247,25 @@ type submission struct {
 // which the caller decodes again.
 func TaskAttempt(c *gin.Context, info *relaycommon.RelayInfo) (bool, *types.NewAPIError) {
 	plan := planOf(c)
-	if plan == nil || plan.submission == nil {
-		return false, nil
-	}
 	changed := false
-	if base := plan.submission.base; base != nil {
-		plan.submission.base = nil
-		if err := replaceStoredBody(c, base); err != nil {
-			return false, storeBodyError(err)
+	if plan != nil && plan.submission != nil {
+		if base := plan.submission.base; base != nil {
+			plan.submission.base = nil
+			if err := replaceStoredBody(c, base); err != nil {
+				return false, storeBodyError(err)
+			}
+			changed = true
 		}
-		changed = true
+	}
+	if plan == nil || plan.submission == nil {
+		return changed, nil
 	}
 	call := attemptCall(c, info)
 	plan.capture(c, call.Group, call.Model, call.Bound)
-	call.Stage, call.Late, call.Unpriced = StageIngress, true, true
-	if !slices.ContainsFunc(plan.scope(StageIngress, call.Group, call.Model, call.Bound), func(instance *request_plugin_setting.Instance) bool {
-		return !plan.ingressRan[instance.ID]
+	call.Stage, call.Late, call.Unpriced, call.beforeDispatch = StageIngress, true, true, true
+	call.deferAudit = plan.submission.convertedModeration
+	if (call.deferAudit || !plan.pendingSiteGuard(model.ActiveSitePromptGuardActivation(), call.Group)) && !slices.ContainsFunc(plan.scope(StageIngress, call.Group, call.Model, call.Bound), func(instance *request_plugin_setting.Instance) bool {
+		return !plan.ingressRan[instance.ID] && (!call.deferAudit || instance.Plugin != moderationPluginKey)
 	}) {
 		return changed, nil
 	}
@@ -206,13 +330,30 @@ func TaskError(apiErr *types.NewAPIError) *dto.TaskError {
 	if apiErr == nil {
 		return nil
 	}
-	return &dto.TaskError{Code: string(apiErr.GetErrorCode()), Message: apiErr.Err.Error(), StatusCode: apiErr.StatusCode, LocalError: true, Error: apiErr.Err}
+	underlying := apiErr.Err
+	message := apiErr.Error()
+	if apiErr.IsLocalContentAudit() {
+		underlying = apiErr
+		message = apiErr.MaskSensitiveError()
+	}
+	return &dto.TaskError{Code: string(apiErr.GetErrorCode()), Message: message, StatusCode: apiErr.StatusCode, LocalError: true, Error: underlying}
+}
+
+func TaskContentAuditError(taskErr *dto.TaskError) *types.NewAPIError {
+	if taskErr == nil || !taskErr.LocalError {
+		return nil
+	}
+	var apiErr *types.NewAPIError
+	if errors.As(taskErr.Error, &apiErr) && apiErr.IsLocalContentAudit() {
+		return apiErr
+	}
+	return nil
 }
 
 // Stopped reports a task error a request plugin's rejection or failure
 // caused; it is neither retried nor hidden from the client.
 func Stopped(taskErr *dto.TaskError) bool {
-	return taskErr != nil && (taskErr.Code == string(types.ErrorCodeRequestRejected) || taskErr.Code == string(types.ErrorCodeRequestPluginFailed))
+	return taskErr != nil && (taskErr.Code == string(types.ErrorCodeRequestRejected) || taskErr.Code == string(types.ErrorCodeRequestPluginFailed) || TaskContentAuditError(taskErr) != nil)
 }
 
 // stageBody is the stored client body as the stage hooks read it.
@@ -422,11 +563,14 @@ func PassThrough(c *gin.Context, info *relaycommon.RelayInfo, storage common.Bod
 
 func attemptCall(c *gin.Context, info *relaycommon.RelayInfo) Call {
 	call := Call{
-		Format:  string(info.GetFinalRequestRelayFormat()),
-		Path:    c.Request.URL.Path,
-		Model:   info.OriginModelName,
-		Group:   requestGroup(c),
-		Attempt: info.RetryIndex,
+		Format:        string(info.GetFinalRequestRelayFormat()),
+		Path:          c.Request.URL.Path,
+		Route:         c.FullPath(),
+		Model:         info.OriginModelName,
+		Group:         requestGroup(c),
+		Attempt:       info.RetryIndex,
+		userEmail:     common.GetContextKeyString(c, constant.ContextKeyUserEmail),
+		auditProvider: SelectedModerationProvider(c),
 	}
 	if plan := planOf(c); plan != nil && plan.submission != nil {
 		call.Format = plan.submission.format
@@ -438,6 +582,33 @@ func attemptCall(c *gin.Context, info *relaycommon.RelayInfo) Call {
 		call.Bound = info.ChannelSetting.RequestPlugins
 	}
 	return call
+}
+
+func SelectedModerationProvider(c *gin.Context) string {
+	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+	if channelType <= constant.ChannelTypeUnknown || common.GetContextKeyInt(c, constant.ContextKeyChannelId) <= 0 {
+		return ""
+	}
+	if channelType == constant.ChannelTypeTaskPlugin {
+		if pinned, ok := common.GetContextKeyType[jsplugin.PinnedPlugin](c, constant.ContextKeyProviderPlugin); ok && pinned.Plugin != nil {
+			return pinned.Plugin.Meta.Key
+		}
+		if settings, ok := common.GetContextKeyType[relaydto.ChannelSettings](c, constant.ContextKeyChannelSetting); ok && settings.TaskPluginKey != "" {
+			return settings.TaskPluginKey
+		}
+	}
+	return constant.ChannelTypeNames[channelType]
+}
+
+func (call Call) moderationAuditRequest(stage string) service.ModerationAuditRequest {
+	request := service.ModerationAuditRequest{
+		Stage: stage, Model: call.Model, UserID: call.User.ID, Token: call.Token, Group: call.Group, Endpoint: call.Route,
+		UserEmail: call.userEmail, Provider: call.auditProvider, ChannelID: call.auditChannelID,
+	}
+	if call.Channel != nil {
+		request.ChannelID = call.Channel.ID
+	}
+	return request
 }
 
 // requestGroup is the group that scopes a request's instances: for a token
@@ -487,6 +658,20 @@ func settle(c *gin.Context, outcome Outcome) *types.NewAPIError {
 		}
 	}
 	if rejected := outcome.Rejected; rejected != nil {
+		if rejected.status != 0 {
+			var apiErr *types.NewAPIError
+			if service.IsPromptGuardRejection(rejected.Code) {
+				message := i18n.MsgPromptGuardUnavailable
+				if rejected.Code == service.PromptGuardBlocked {
+					message = i18n.MsgPromptGuardBlocked
+				}
+				apiErr = types.NewLocalContentAuditError(types.ErrorCode(rejected.Code), i18n.T(c, message), rejected.status)
+			} else {
+				apiErr = newModerationBlockError(rejected.Message, rejected.status)
+			}
+			service.RequestPolicy(c).AddEvent(service.PolicyEvent{Status: apiErr.StatusCode, ErrorCode: string(apiErr.GetErrorCode()), ErrorSource: "local", Decision: service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "plugin"}, Health: "unchanged"})
+			return apiErr
+		}
 		service.RequestPolicy(c).AddEvent(service.PolicyEvent{ErrorCode: string(types.ErrorCodeRequestRejected), ErrorSource: "local", Decision: service.PolicyDecision{Action: "stop", Reason: "local_rejection", Source: "plugin"}, Health: "unchanged"})
 		message := rejected.Message
 		if message == "" {
@@ -627,7 +812,8 @@ type DryRunResult struct {
 	ReasoningEffortBefore string `json:"reasoning_effort_before"`
 	// Reply is a DryRunReply when the input has a reply, null when the
 	// request stopped before it.
-	Reply json.RawMessage `json:"reply,omitempty"`
+	Reply          json.RawMessage               `json:"reply,omitempty"`
+	ModerationKeys []service.ModerationKeyStatus `json:"moderation_keys,omitempty"`
 }
 
 // DryRun runs the four stages on input without sending or charging
@@ -652,6 +838,7 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 	if plan == nil {
 		return result
 	}
+	plan.dryRun = true
 	call := Call{Format: input.Format, Path: input.Path, Model: input.Model, UpstreamModel: input.Model, Group: input.Group, User: input.User, Body: input.Body}
 	stages := append([]struct {
 		stage string
@@ -692,6 +879,9 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 		}
 	}
 	result.Record = relaycommon.CapRequestPluginRecord(result.Record)
+	if input.Instance != nil && input.Instance.Plugin == moderationPluginKey {
+		result.ModerationKeys = service.ModerationDryRunKeys(ctx, input.Instance.Config)
+	}
 	for _, effect := range call.Headers {
 		for _, name := range effect.Remove {
 			name = http.CanonicalHeaderKey(strings.TrimSpace(name))

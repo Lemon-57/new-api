@@ -63,6 +63,10 @@ func main() {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
 	}
+	if err := common.InitModerationRedisClient(os.Getenv("MODERATION_REDIS_CONN_STRING")); err != nil {
+		common.SysError(common.LogText("moderation Redis is unavailable: %s", err.Error()))
+	}
+	defer common.CloseModerationRedisClient()
 
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
@@ -139,6 +143,9 @@ func main() {
 		service.RegisterSyncTopic(model.SyncTopicSubscriptionPlans, func(context.Context) error { return model.PurgeSubscriptionPlanCache() })
 	}
 	service.StartNodeSync()
+	moderationSyncContext, stopModerationSync := context.WithCancel(context.Background())
+	defer stopModerationSync()
+	service.StartRequestPluginConfigSync(moderationSyncContext)
 
 	// 热更新配置
 	go model.SyncOptions(common.SyncFrequency)
@@ -191,6 +198,7 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 	service.StartContentModerationRetention()
+	stopPromptGuardWorkers := service.StartPromptGuardWorkers()
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true
@@ -264,6 +272,9 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	}
+	if err := stopPromptGuardWorkers(ctx); err != nil {
+		common.SysError(common.LogText("prompt guard worker shutdown exceeded the deadline"))
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
@@ -341,6 +352,12 @@ func InitResources() error {
 		common.FatalLog(common.LogText("failed to initialize database: %s", err.Error()))
 		return err
 	}
+	schemaContext, cancelSchemaCheck := context.WithTimeout(context.Background(), 5*time.Second)
+	err = model.CheckModerationDatabaseSchema(schemaContext)
+	cancelSchemaCheck()
+	if err != nil {
+		return err
+	}
 	// Before the loads below: a write made while they run is reloaded later.
 	service.ReadStartupSyncRevisions()
 	if err = authz.Init(model.DB); err != nil {
@@ -370,6 +387,9 @@ func InitResources() error {
 		}
 	}
 	model.InitOptionMap()
+	if revision := model.ActiveRequestPluginConfigRevision(); revision.BlockingActivationDegraded {
+		service.SyncTopicLoadFailed(model.SyncTopicOptions, errors.New("Prompt Guard blocking activation degraded: "+revision.LoadError))
+	}
 
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()

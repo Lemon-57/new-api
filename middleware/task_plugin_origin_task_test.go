@@ -15,6 +15,8 @@ import (
 	appI18n "github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -293,10 +295,27 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 }
 
 func TestPrepareTaskPluginEndpointPinsOriginTaskChannel(t *testing.T) {
+	require.NoError(t, appI18n.Init())
 	setupOriginTaskDB(t)
-	channel := insertOriginTaskChannel(t, common.ChannelStatusEnabled)
-	insertOriginOwnedTask(t, "task-endpoint", 7, channel.Id, "origin-endpoint")
 	const key = "origin-endpoint"
+	previousMemory, previousMaster := common.MemoryCacheEnabled, common.IsMasterNode
+	previousLogDB, previousLogType := model.LOG_DB, common.LogDatabaseType()
+	t.Setenv("LOG_SQL_DSN", "")
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled, common.IsMasterNode = previousMemory, previousMaster
+		model.LOG_DB = previousLogDB
+		common.SetLogDatabaseType(previousLogType)
+	})
+	common.MemoryCacheEnabled, common.IsMasterNode = false, false
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
+	channel := model.Channel{Name: "origin-channel", Key: "fixture", Status: common.ChannelStatusEnabled,
+		Type: constant.ChannelTypeTaskPlugin, Group: "vip", Models: "claimed-model"}
+	channel.SetSetting(kitdto.ChannelSettings{TaskPluginKey: key})
+	require.NoError(t, model.DB.Create(&channel).Error)
+	require.NoError(t, channel.AddAbilities(model.DB))
+	origin := insertOriginOwnedTask(t, "task-endpoint", 7, channel.Id, key)
+	require.NoError(t, model.DB.Model(origin).Update("group", "vip").Error)
 	_, err := jsplugin.DefaultRegistry.Register(taskProtocolPluginSource(
 		key,
 		"1.0.0",
@@ -307,24 +326,38 @@ func TestPrepareTaskPluginEndpointPinsOriginTaskChannel(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister(key)) })
 
-	reached := false
-	router := gin.New()
-	router.POST("/v1/responses", func(c *gin.Context) {
-		common.SetContextKey(c, constant.ContextKeyUserId, 7)
-		c.Next()
-	}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), func(c *gin.Context) {
-		reached = true
-		pinnedID, ok := resolvedOriginPin(c)
-		require.True(t, ok)
-		assert.Equal(t, channel.Id, pinnedID)
-		c.Status(http.StatusNoContent)
-	})
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"claimed-model","input":"hello"}`))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, request)
-	assert.True(t, reached)
-	assert.Equal(t, http.StatusNoContent, recorder.Code)
+	for _, scenario := range []struct {
+		name   string
+		groups []string
+		status int
+	}{
+		{name: "resolve audit scope from the origin channel", groups: []string{"default", "vip"}, status: http.StatusNoContent},
+		{name: "disallowed origin group stops before ingress", groups: []string{"default"}, status: http.StatusForbidden},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			reached := false
+			routes := gin.New()
+			routes.POST("/v1/responses", func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUserId, 7)
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "auto")
+				common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, scenario.groups)
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, "default")
+				c.Next()
+			}, PinTaskPluginEndpoint(), PrepareTaskPluginEndpoint(), DistributeRelay(types.RelayFormatTask), func(c *gin.Context) {
+				reached = true
+				assert.Equal(t, channel.Id, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+				assert.Equal(t, "vip", common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
+				c.Status(http.StatusNoContent)
+			})
+			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"claimed-model","input":"hello"}`))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			routes.ServeHTTP(recorder, request)
+			assert.Equal(t, scenario.status, recorder.Code, recorder.Body.String())
+			assert.Equal(t, scenario.status == http.StatusNoContent, reached)
+		})
+	}
 }
 
 func TestPrepareTaskPluginEndpointRejectsUnknownOriginTask(t *testing.T) {

@@ -61,6 +61,15 @@ func TestResetStatusCode(t *testing.T) {
 			require.Equal(t, tc.expectedCode, newAPIError.StatusCode)
 		})
 	}
+	t.Run("local moderation status does not use channel overrides", func(t *testing.T) {
+		local := types.NewLocalContentAuditError(types.ErrorCodeContentPolicyViolation, "Adjust the fixture", http.StatusTooManyRequests)
+		upstream := types.WithOpenAIError(types.OpenAIError{Code: "content_policy_violation", Message: "Provider refusal"}, http.StatusTooManyRequests)
+		const mapping = `{"429":503}`
+		ResetStatusCode(local, mapping)
+		ResetStatusCode(upstream, mapping)
+		require.Equal(t, http.StatusTooManyRequests, local.StatusCode)
+		require.Equal(t, http.StatusServiceUnavailable, upstream.StatusCode)
+	})
 }
 
 func TestRelayErrorHandlerTruncatesInvalidJSONBodyInLog(t *testing.T) {

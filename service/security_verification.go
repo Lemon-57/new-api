@@ -16,26 +16,34 @@ import (
 )
 
 const (
-	VerificationMethodTwoFA              = "2fa"
-	VerificationMethodPasskey            = "passkey"
-	VerificationMethodPassword           = "password"
-	VerificationMethodOAuth              = "oauth"
-	VerificationMethodSession            = "session"
-	VerificationScopeChannelKeyRead      = "channel.key.read"
-	VerificationScopePasskeyRegister     = "passkey.register"
-	VerificationScopePasskeyDelete       = "passkey.delete"
-	VerificationScopeTwoFASetup          = "2fa.setup"
-	VerificationScopeTwoFADisable        = "2fa.disable"
-	VerificationScopeTwoFABackupCodes    = "2fa.backup_codes.regenerate"
-	VerificationScopeLogin               = "auth.login"
-	VerificationScopeAccessTokenGenerate = "access_token.generate"
-	VerificationScopeAccessTokenRevoke   = "access_token.revoke"
-	VerificationScopeAccessTokenUpdate   = "access_token.update"
-	VerificationScopeAccountBind         = "account.binding.bind"
-	VerificationScopeAccountUnbind       = "account.binding.unbind"
-	VerificationScopePasswordSet         = "account.password.set"
-	VerificationScopePasswordChange      = "account.password.change"
-	VerificationScopeAccountDelete       = "account.delete"
+	VerificationMethodTwoFA                    = "2fa"
+	VerificationMethodPasskey                  = "passkey"
+	VerificationMethodPassword                 = "password"
+	VerificationMethodOAuth                    = "oauth"
+	VerificationMethodSession                  = "session"
+	VerificationScopeChannelKeyRead            = "channel.key.read"
+	VerificationScopePromptAuditInput          = "prompt_audit.input.read"
+	VerificationScopeModerationRiskHashesClear = "moderation.risk_hashes.clear"
+	VerificationScopeModerationAllowlist       = "moderation.allowlist.update"
+	VerificationScopeCyberSessionPolicy        = "moderation.cyber_session.update"
+	VerificationScopeModerationProviderKeys    = "moderation.provider_keys.update"
+	VerificationScopeModerationMailTemplates   = "moderation.mail_templates.update"
+	VerificationScopeModerationSuspension      = "moderation.suspension.release"
+	VerificationScopeSitePromptGuard           = "moderation.prompt_guard.update"
+	VerificationScopePasskeyRegister           = "passkey.register"
+	VerificationScopePasskeyDelete             = "passkey.delete"
+	VerificationScopeTwoFASetup                = "2fa.setup"
+	VerificationScopeTwoFADisable              = "2fa.disable"
+	VerificationScopeTwoFABackupCodes          = "2fa.backup_codes.regenerate"
+	VerificationScopeLogin                     = "auth.login"
+	VerificationScopeAccessTokenGenerate       = "access_token.generate"
+	VerificationScopeAccessTokenRevoke         = "access_token.revoke"
+	VerificationScopeAccessTokenUpdate         = "access_token.update"
+	VerificationScopeAccountBind               = "account.binding.bind"
+	VerificationScopeAccountUnbind             = "account.binding.unbind"
+	VerificationScopePasswordSet               = "account.password.set"
+	VerificationScopePasswordChange            = "account.password.change"
+	VerificationScopeAccountDelete             = "account.delete"
 	// Administrative step-up scopes bind the managed user into the proof so a
 	// proof issued for one account cannot be replayed against another.
 	VerificationScopeAdminUserCreate       = "admin.user.create"
@@ -70,6 +78,34 @@ type VerificationOperation struct {
 
 type ChannelKeyReadContext struct {
 	ChannelID int `json:"channel_id"`
+}
+
+type PromptAuditInputContext struct {
+	AuditID int `json:"audit_id"`
+}
+
+type ModerationSuspensionContext struct {
+	UserID  int `json:"user_id"`
+	AuditID int `json:"audit_id"`
+}
+
+type ModerationAllowlistContext struct {
+	ExpectedVersion int64 `json:"expected_config_version"`
+	UserIDs         []int `json:"risk_control_log_only_user_ids"`
+}
+
+type CyberSessionPolicyContext struct {
+	ExpectedVersion int64 `json:"expected_config_version"`
+	Enabled         *bool `json:"enabled"`
+	TTLSeconds      int64 `json:"ttl_seconds"`
+}
+
+func (request CyberSessionPolicyContext) Policy() (model.CyberSessionPolicy, bool) {
+	if request.Enabled == nil || request.ExpectedVersion < 1 || request.ExpectedVersion > 1<<53-1 {
+		return model.CyberSessionPolicy{}, false
+	}
+	policy := model.CyberSessionPolicy{Enabled: *request.Enabled, TTLSeconds: request.TTLSeconds}
+	return policy, policy.Valid()
 }
 
 type AccountBindingContext struct {
@@ -169,6 +205,59 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
+	case VerificationScopePromptAuditInput:
+		var context PromptAuditInputContext
+		if len(fields) != 1 || common.Unmarshal(fields["audit_id"], &context.AuditID) != nil || context.AuditID <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeModerationSuspension:
+		var target ModerationSuspensionContext
+		if len(fields) != 2 || common.Unmarshal(operation.Context, &target) != nil || target.UserID <= 0 || target.AuditID <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = target
+	case VerificationScopeModerationAllowlist:
+		var context ModerationAllowlistContext
+		if len(fields) != 2 || len(operation.Context) > model.MaxModerationLogOnlyUsersBytes+1024 ||
+			common.Unmarshal(operation.Context, &context) != nil || context.ExpectedVersion < 1 || context.ExpectedVersion > 1<<53-1 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		ids, err := model.NormalizeModerationLogOnlyUsers(context.UserIDs)
+		if err != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.UserIDs = ids
+		normalized = context
+	case VerificationScopeCyberSessionPolicy:
+		var context CyberSessionPolicyContext
+		if len(fields) != 3 || common.Unmarshal(operation.Context, &context) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		if _, valid := context.Policy(); !valid {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeModerationProviderKeys:
+		var intent moderationProviderKeyIntent
+		if len(fields) != 6 || len(operation.Context) > 8<<10 || common.Unmarshal(operation.Context, &intent) != nil || !intent.normalize() {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = intent
+	case VerificationScopeModerationMailTemplates:
+		var intent moderationMailTemplateIntent
+		var digest *string
+		if len(fields) != 4 || len(operation.Context) > 1024 || common.Unmarshal(fields["template_digest"], &digest) != nil || digest == nil ||
+			common.Unmarshal(operation.Context, &intent) != nil || !intent.valid() {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = intent
+	case VerificationScopeSitePromptGuard:
+		var intent sitePromptGuardIntent
+		if len(fields) != 2 || len(operation.Context) > 1024 || common.Unmarshal(operation.Context, &intent) != nil || !intent.valid() {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = intent
 	case VerificationScopeAccountBind:
 		var context AccountBindingContext
 		if common.Unmarshal(operation.Context, &context) != nil {
@@ -259,7 +348,7 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
-	case VerificationScopePasskeyRegister, VerificationScopePasskeyDelete, VerificationScopeTwoFASetup,
+	case VerificationScopeModerationRiskHashesClear, VerificationScopePasskeyRegister, VerificationScopePasskeyDelete, VerificationScopeTwoFASetup,
 		VerificationScopeTwoFADisable, VerificationScopeTwoFABackupCodes,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete:
 		if len(fields) != 0 {
@@ -319,12 +408,13 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		methods = append(methods, VerificationMethodPasskey)
 	}
 	switch scope {
-	case VerificationScopeChannelKeyRead, VerificationScopePasskeyDelete, VerificationScopeLogin:
+	case VerificationScopeChannelKeyRead, VerificationScopePromptAuditInput, VerificationScopeModerationRiskHashesClear, VerificationScopePasskeyDelete, VerificationScopeLogin:
 	case VerificationScopeTwoFADisable, VerificationScopeTwoFABackupCodes:
 		if !state.HasTwoFA {
 			return nil, model.ErrTwoFANotEnabled
 		}
 	case VerificationScopePasskeyRegister, VerificationScopeTwoFASetup,
+		VerificationScopeModerationAllowlist, VerificationScopeCyberSessionPolicy, VerificationScopeModerationProviderKeys, VerificationScopeModerationMailTemplates, VerificationScopeModerationSuspension, VerificationScopeSitePromptGuard,
 		VerificationScopeAccessTokenGenerate, VerificationScopeAccessTokenUpdate, VerificationScopeAccessTokenRevoke,
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
@@ -375,8 +465,12 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
-		return nil, ErrVerificationForbidden
+	switch scope {
+	case VerificationScopeChannelKeyRead, VerificationScopePromptAuditInput, VerificationScopeModerationRiskHashesClear, VerificationScopeModerationAllowlist,
+		VerificationScopeCyberSessionPolicy, VerificationScopeModerationProviderKeys, VerificationScopeModerationMailTemplates, VerificationScopeModerationSuspension, VerificationScopeSitePromptGuard:
+		if state.Role != common.RoleRootUser {
+			return nil, ErrVerificationForbidden
+		}
 	}
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
 		return nil, ErrVerificationForbidden
@@ -393,6 +487,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
+				VerificationScopeModerationAllowlist, VerificationScopeCyberSessionPolicy, VerificationScopeModerationProviderKeys, VerificationScopeModerationMailTemplates, VerificationScopeModerationSuspension, VerificationScopeSitePromptGuard,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
 				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:

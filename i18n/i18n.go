@@ -116,6 +116,13 @@ func Translate(lang, key string, args ...map[string]any) string {
 	return msg
 }
 
+func ResolveLanguage(lang string) string {
+	if lang == "" {
+		lang = common.DefaultLanguage
+	}
+	return normalizeLang(lang)
+}
+
 // userLangLoaderFunc is a function that loads user language from database/cache
 // It's set by the model package to avoid circular imports
 var userLangLoaderFunc func(userId int) string

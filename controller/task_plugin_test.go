@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -450,6 +452,10 @@ func TestMasterSwitchEmptiesOptionsAndKeepsList(t *testing.T) {
 // are still checked when saved.
 func TestMasterSwitchKeepsRequestProcessingPlugins(t *testing.T) {
 	setupTaskPluginControllerTest(t)
+	previousLogDB, previousRedis := model.LOG_DB, common.RedisEnabled
+	model.LOG_DB, common.RedisEnabled = model.DB, false
+	t.Cleanup(func() { model.LOG_DB, common.RedisEnabled = previousLogDB, previousRedis })
+	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.AuditLog{}, &model.SystemTask{}))
 	originalOptions := common.OptionMap
 	common.OptionMap = map[string]string{}
 	t.Cleanup(func() { common.OptionMap = originalOptions })
@@ -506,10 +512,10 @@ export function validateConfig(config) { if (config.limit === 13) throw new Erro
 		UpdateRequestPluginInstances(c)
 		return recorder.Code, recorder.Body.String()
 	}
-	code, body := save(`{"instances":[{"name":"A","plugin":"rp-master-off","enabled":true,"global":true,"config":{"limit":13}}]}`)
+	code, body := save(`{"expected_config_version":1,"instances":[{"name":"A","plugin":"rp-master-off","enabled":true,"global":true,"config":{"limit":13}}]}`)
 	assert.Equal(t, http.StatusBadRequest, code)
 	assert.Contains(t, body, "13 is unlucky")
-	code, body = save(`{"instances":[{"name":"A","plugin":"rp-master-off","enabled":true,"global":true}]}`)
+	code, body = save(`{"expected_config_version":1,"instances":[{"name":"A","plugin":"rp-master-off","enabled":true,"global":true}]}`)
 	require.Equal(t, http.StatusOK, code, body)
 	instances := request_plugin_setting.GetInstances()
 	require.Len(t, instances, 1)
@@ -2038,6 +2044,10 @@ func TestUploadTaskPluginStoresSidecarIconAndServesIt(t *testing.T) {
 
 func TestRequestPluginInstancesAPI(t *testing.T) {
 	setupTaskPluginControllerTest(t)
+	previousLogDB, previousRedis := model.LOG_DB, common.RedisEnabled
+	model.LOG_DB, common.RedisEnabled = model.DB, false
+	t.Cleanup(func() { model.LOG_DB, common.RedisEnabled = previousLogDB, previousRedis })
+	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.AuditLog{}, &model.SystemTask{}))
 	originalOptions := common.OptionMap
 	common.OptionMap = map[string]string{}
 	t.Cleanup(func() { common.OptionMap = originalOptions })
@@ -2056,15 +2066,36 @@ export function parseTaskResult() { return {}; }`,
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
 	}
+	previousRiskControl := model.ActiveModerationRiskControl().Err() == nil
 	t.Cleanup(func() {
+		if previousRiskControl != (model.ActiveModerationRiskControl().Err() == nil) {
+			version, err := model.ReadRequestPluginConfigVersion(context.Background())
+			require.NoError(t, err)
+			_, err = model.SaveModerationRiskControl(context.Background(), version, previousRiskControl)
+			require.NoError(t, err)
+		}
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
 	})
+	version := int64(1)
+	role, session := common.RoleRootUser, false
 	call := func(handler gin.HandlerFunc, method, body string) (int, string) {
+		if method == http.MethodPut && gjson.Get(body, "instances").Exists() && !gjson.Get(body, "expected_config_version").Exists() {
+			body = fmt.Sprintf(`{"expected_config_version":%d,`, version) + strings.TrimPrefix(body, "{")
+		}
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(method, "/api/request_plugin/instances", strings.NewReader(body))
-		c.Set("role", common.RoleRootUser)
+		c.Set("role", role)
+		if session {
+			c.Set("id", 1)
+			c.Set("session_id", "moderation-root-fixture")
+			c.Set("session_version", int64(1))
+			c.Set("auth_version", int64(1))
+		}
 		handler(c)
+		if next := gjson.Get(recorder.Body.String(), "data.config_version").Int(); next > 0 {
+			version = next
+		}
 		return recorder.Code, recorder.Body.String()
 	}
 
@@ -2131,6 +2162,13 @@ export function parseTaskResult() { return {}; }`,
 	}
 	require.NoError(t, common.Unmarshal([]byte(body), &read))
 	assert.Equal(t, instances, read.Data.Instances)
+	assert.EqualValues(t, 2, gjson.Get(body, "data.config_version").Int())
+	code, body = call(UpdateRequestPluginInstances, http.MethodPut, `{"expected_config_version":1,"instances":[]}`)
+	assert.Equal(t, http.StatusConflict, code)
+	assert.Contains(t, body, "Reload before saving again")
+	code, _ = call(UpdateRequestPluginInstances, http.MethodPut, `{"expected_config_version":0,"instances":[]}`)
+	assert.Equal(t, http.StatusBadRequest, code)
+	assert.Equal(t, instances, request_plugin_setting.GetInstances())
 
 	// The general settings API cannot skip the checks.
 	code, body = call(UpdateOption, http.MethodPut, `{"key":"request_plugin_setting.instances","value":"[]"}`)
@@ -2170,6 +2208,63 @@ export function parseTaskResult() { return {}; }`,
 		assert.Equal(t, http.StatusBadRequest, code, bad)
 		assert.Contains(t, body, `"success":false`)
 	}
+	t.Run("Prompt Guard credentials do not leave the server or follow a changed node", func(t *testing.T) {
+		const plaintext = "prompt-guard-test-key"
+		const guard = `{"instances":[{"id":"rp_guard001","name":"Fixture guard","plugin":"content-moderation","enabled":false,"config":{"promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"guard fixture","url":"https://guard.example.invalid/v1/chat/completions","key":"` + plaintext + `"}]}}]}`
+		status, result := call(UpdateRequestPluginInstances, http.MethodPut, guard)
+		require.Equal(t, http.StatusOK, status, result)
+		assert.NotContains(t, result, plaintext)
+		assert.NotContains(t, result, "guard-key:v1:")
+		assert.Equal(t, "[stored key]", gjson.Get(result, "data.instances.0.config.promptGuardEndpoints.0.key").Str)
+		var option model.Option
+		require.NoError(t, model.DB.Where("key = ?", request_plugin_setting.InstancesOption).First(&option).Error)
+		assert.NotContains(t, option.Value, plaintext)
+		assert.Contains(t, option.Value, "guard-key:v1:")
+		status, result = call(GetRequestPluginInstances, http.MethodGet, "")
+		require.Equal(t, http.StatusOK, status)
+		assert.NotContains(t, result, plaintext)
+		assert.NotContains(t, result, "guard-key:v1:")
+		saved := "{" + `"instances":` + gjson.Get(result, "data.instances").Raw + "}"
+		changed := strings.Replace(saved, "guard.example.invalid", "different.example.invalid", 1)
+		status, _ = call(UpdateRequestPluginInstances, http.MethodPut, changed)
+		assert.Equal(t, http.StatusBadRequest, status)
+		status, result = call(UpdateRequestPluginInstances, http.MethodPut, saved)
+		require.Equal(t, http.StatusOK, status, result)
+		assert.NotContains(t, result, plaintext)
+		activate := strings.Replace(saved, `"enabled":false`, `"enabled":true`, 1)
+		status, result = call(UpdateRequestPluginInstances, http.MethodPut, activate)
+		require.Equal(t, http.StatusBadRequest, status, result)
+		assert.Contains(t, result, "Confirm before enabling synchronous Prompt Guard")
+		assert.False(t, request_plugin_setting.GetInstances()[0].Enabled)
+		status, result = call(UpdateRequestPluginInstances, http.MethodPut, `{"confirm_prompt_guard_blocking":true,`+strings.TrimPrefix(activate, "{"))
+		require.Equal(t, http.StatusOK, status, result)
+		assert.True(t, request_plugin_setting.GetInstances()[0].Enabled)
+		assert.False(t, gjson.Get(result, "data.risk_control_enabled").Bool(), "a new instance cannot enable the site-wide control")
+	})
+	t.Run("risk control requires a root session and confirmation before resuming blocking", func(t *testing.T) {
+		expected := version
+		body := fmt.Sprintf(`{"expected_config_version":%d,"risk_control_enabled":true}`, expected)
+		status, _ := call(UpdateModerationRiskControl, http.MethodPut, body)
+		assert.Equal(t, http.StatusForbidden, status)
+		session, role = true, common.RoleAdminUser
+		status, _ = call(UpdateModerationRiskControl, http.MethodPut, body)
+		assert.Equal(t, http.StatusForbidden, status)
+		role = common.RoleRootUser
+		status, result := call(UpdateModerationRiskControl, http.MethodPut, body)
+		require.Equal(t, http.StatusBadRequest, status, result)
+		assert.Equal(t, "prompt_audit_blocking_confirmation_required", gjson.Get(result, "code").Str)
+		before := request_plugin_setting.GetInstances()[0]
+		status, result = call(UpdateModerationRiskControl, http.MethodPut, `{"confirm_prompt_guard_blocking":true,`+strings.TrimPrefix(body, "{"))
+		require.Equal(t, http.StatusOK, status, result)
+		assert.True(t, gjson.Get(result, "data.risk_control_enabled").Bool())
+		status, _ = call(UpdateModerationRiskControl, http.MethodPut, fmt.Sprintf(`{"expected_config_version":%d,"risk_control_enabled":false}`, expected))
+		assert.Equal(t, http.StatusConflict, status)
+		status, result = call(UpdateModerationRiskControl, http.MethodPut, fmt.Sprintf(`{"expected_config_version":%d,"risk_control_enabled":false}`, version))
+		require.Equal(t, http.StatusOK, status, result)
+		assert.False(t, gjson.Get(result, "data.risk_control_enabled").Bool())
+		assert.Equal(t, before, request_plugin_setting.GetInstances()[0])
+		assert.False(t, service.ReadModerationSuspensionSettings(before.Config).Enabled)
+	})
 }
 
 func TestUploadTaskPluginAppliesMarketplaceKeyRulesAndCountsCommunityInstalls(t *testing.T) {

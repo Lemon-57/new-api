@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -26,6 +27,10 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	if cyberPolicy := service.ParseUpstreamCyberPolicy(responseBody, resp.StatusCode); cyberPolicy != nil {
+		requestplugin.RecordUpstreamCyberPolicy(c, info, resp.StatusCode, cyberPolicy)
+		return nil, cyberPolicy
 	}
 	err = common.Unmarshal(responseBody, &responsesResponse)
 	if err != nil {
@@ -75,6 +80,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	var cyberUsage *dto.Usage
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -89,8 +95,22 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
+		var cyberPolicy *types.NewAPIError
+		switch streamResponse.Type {
+		case "", "error", "response.error", "response.failed":
+			cyberPolicy = service.ParseUpstreamCyberPolicy(common.StringToByteSlice(data), http.StatusOK)
+		}
+		if cyberPolicy != nil {
+			cyberUsage = service.UpstreamCyberPolicyUsage(cyberPolicy)
+			info.StreamStatus.MarkFailed(string(cyberPolicy.GetErrorCode()), "invalid_request_error", http.StatusOK)
+			requestplugin.RecordUpstreamCyberPolicy(c, info, http.StatusOK, cyberPolicy)
+		}
 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
 			sr.Stop(err)
+			return
+		}
+		if cyberPolicy != nil {
+			sr.Stop(nil)
 			return
 		}
 		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
@@ -107,6 +127,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
+	if cyberUsage != nil {
+		return cyberUsage, nil
+	}
 	return accumulator.Finish(), nil
 }
 

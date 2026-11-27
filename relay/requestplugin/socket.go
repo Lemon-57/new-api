@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -33,18 +34,27 @@ const (
 	maxRealtimeCancels = 8
 )
 
+const socketAuditStageKey = "request_plugin_socket_audit_stage"
+
 // SocketIngress takes the execution plan of one Responses WebSocket
 // response.create and runs the ingress stage on its stored body, as Ingress
 // does for an HTTP request. changed reports a patched body, which the caller
-// decodes again. The plan stays on c for the later stages, the reply check
-// and the report.
-func SocketIngress(c *gin.Context, format types.RelayFormat) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+// decodes again. Resolve any deferred Guard rejection through selected or
+// unrouted moderation before billing or upstream dispatch. The plan stays
+// on c for the later stages, the reply check and the report.
+func SocketIngress(c *gin.Context, format types.RelayFormat, firstTurn bool, lockedProvider string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	stage := service.PromptGuardStageSubsequentTurn
+	if firstTurn {
+		stage = service.PromptGuardStageFirstTurn
+	}
+	c.Set(socketAuditStageKey, stage)
+	captureSiteCyberSession(c)
 	plan := NewPlan()
 	if plan == nil {
 		return false, nil, nil, nil
 	}
-	plan.socket = true
-	return plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	plan.socketStage = stage
+	return plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel), lockedProvider)
 }
 
 // SocketResponse is the reply check and the report capture of one response
@@ -224,15 +234,17 @@ func (response *realtimeResponse) stopped() *types.NewAPIError {
 
 // NewRealtime starts the request plugins of a Realtime session on its
 // channel. toClient and toTarget write one event to the client and to the
-// upstream. It returns nil when no instance runs at ingress, checks the
-// reply or may report: the session then relays its events untouched.
+// upstream.
 func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget func([]byte)) *Realtime {
-	plan := planOf(c)
-	if plan == nil || info == nil {
+	if info == nil {
 		return nil
 	}
+	plan := planOf(c)
+	if plan == nil {
+		plan = &Plan{}
+	}
 	call := attemptCall(c, info)
-	r := &Realtime{c: c, ctx: c.Request.Context(), plan: plan, request: c.GetString(common.RequestIdKey), toClient: toClient, toTarget: toTarget, responses: map[string]*realtimeResponse{}}
+	r := &Realtime{c: c, ctx: c.Request.Context(), plan: plan, request: c.GetString(common.RequestIdKey), toClient: toClient, toTarget: toTarget}
 	r.ingress = plan.scope(StageIngress, call.Group, call.Model, call.Bound)
 	if plan.replies {
 		r.reply = plan.scope(StageReply, call.Group, call.Model, call.Bound)
@@ -242,12 +254,13 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 			r.reports = append(r.reports, reportTarget{plugin: plan.plugins[instance.Plugin], instance: instance})
 		}
 	}
-	if len(r.ingress) == 0 && len(r.reply) == 0 && len(r.reports) == 0 {
-		return nil
+	if r.HandlesServerEvents() {
+		r.responses = make(map[string]*realtimeResponse)
 	}
 	call.Format = string(types.RelayFormatOpenAIRealtime)
+	call.realtime = true
 	r.call = call
-	r.tctx = jsplugin.TransformContext{Format: call.Format, Path: call.Path, Model: call.Model, UpstreamModel: call.UpstreamModel, Group: call.Group, Channel: call.Channel, User: call.User, Token: call.Token}
+	r.tctx = jsplugin.TransformContext{Format: call.Format, Path: call.Path, Route: call.Route, Model: call.Model, UpstreamModel: call.UpstreamModel, Group: call.Group, Channel: call.Channel, User: call.User, Token: call.Token}
 	return r
 }
 
@@ -258,13 +271,10 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 // event they rejected, which the client got an error event for. Any other
 // event passes as it is, unread.
 func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte, dropped bool) {
-	if len(r.ingress) == 0 {
-		return nil, false
-	}
 	var members [][2]string
 	switch eventType {
 	case "input_audio_buffer.append":
-		if !r.audioSeen {
+		if !r.audioSeen && len(r.ingress) != 0 {
 			r.audioSeen = true
 			r.audioUnchecked()
 		}
@@ -278,8 +288,11 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 	default:
 		return nil, false
 	}
+	if (len(r.ingress) == 0 && !r.plan.siteGuardApplies(r.call.Group)) || r.isClosed() {
+		return nil, false
+	}
 	view, audio := realtimeView(message, members)
-	if view == nil || r.isClosed() {
+	if view == nil && !model.ActiveSitePromptGuardActivation().DegradedFor(r.call.Group) {
 		return nil, false
 	}
 	call := r.call
@@ -384,6 +397,9 @@ func (e errRealtimeMember) Error() string {
 // stopped, or for a response they stopped (eventID "").
 func realtimeError(apiErr *types.NewAPIError, eventID string) []byte {
 	openAIErr := apiErr.ToOpenAIError()
+	if apiErr.IsLocalContentAudit() {
+		openAIErr.Type = "invalid_request_error"
+	}
 	errorObject := gin.H{"type": openAIErr.Type, "code": openAIErr.Code, "message": openAIErr.Message, "param": openAIErr.Param}
 	if eventID != "" {
 		errorObject["event_id"] = eventID
@@ -454,13 +470,17 @@ func (r *Realtime) isClosed() bool {
 	return r.closed
 }
 
+func (r *Realtime) HandlesServerEvents() bool {
+	return r != nil && (len(r.reply) != 0 || len(r.reports) != 0)
+}
+
 // ServerEvent passes one upstream event to the client: the text of each
 // response through its reply check, and the events of each response to its
 // report, which runs at response.done. eventType is the type the session
 // already read; usage and quota are what a response.done was billed, nil
 // and 0 for any other event. Audio deltas are never read.
 func (r *Realtime) ServerEvent(eventType string, message []byte, usage *dto.RealtimeUsage, quota int) {
-	if len(r.reply) == 0 && len(r.reports) == 0 || r.isClosed() {
+	if !r.HandlesServerEvents() || r.isClosed() {
 		r.toClient(message)
 		return
 	}

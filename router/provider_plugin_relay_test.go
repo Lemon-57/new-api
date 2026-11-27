@@ -2,11 +2,15 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"maps"
 	"mime"
@@ -14,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,6 +32,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -36,8 +43,11 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -110,6 +120,7 @@ func writeChat(w http.ResponseWriter, request capturedRequest) {
 type relayHarness struct {
 	gateway  *httptest.Server
 	upstream *fakeUpstream
+	router   *gin.Engine
 	userID   int
 	tokenID  int
 	active   atomic.Int64
@@ -129,7 +140,7 @@ func (h *relayHarness) waitIdle(t *testing.T) {
 	}
 }
 
-func newRelayHarness(t *testing.T) *relayHarness {
+func newRelayHarness(t *testing.T, middlewares ...gin.HandlerFunc) *relayHarness {
 	t.Helper()
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
@@ -147,9 +158,10 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	token := model.Token{UserId: user.Id, Key: relayTestToken, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100_000_000, Group: "default"}
 	require.NoError(t, model.DB.Create(&token).Error)
 	engine := gin.New()
+	engine.Use(middlewares...)
 	SetRelayRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
-	harness := &relayHarness{upstream: newFakeUpstream(t), userID: user.Id, tokenID: token.Id}
+	harness := &relayHarness{upstream: newFakeUpstream(t), router: engine, userID: user.Id, tokenID: token.Id}
 	harness.gateway = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		harness.active.Add(1)
 		defer harness.active.Add(-1)
@@ -157,6 +169,2160 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	}))
 	t.Cleanup(harness.gateway.Close)
 	return harness
+}
+
+func TestContentModerationRejectionUsesTheClientProtocol(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}))
+	registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"content-moderation",name:"Moderation",version:"1.0.0",author:{name:"Fixture"},requiredCapabilities:["moderation-audit@1"]};
+export function ingress(ctx, req) {
+  if (JSON.stringify(req.body).includes("reply provenance fixture")) return {action:"continue"};
+  return {action:"reject",code:"moderation.flagged",message:"Please revise the fixture"};
+}
+export function reply() { return {action:"stop",code:"moderation.flagged",message:"Please revise the fixture"}; }`)
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	previousErrorLog := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = true
+	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLog })
+	channel := harness.install(t, harness.newChannel(constant.ChannelTypeOpenAI, "relay-test-key"))
+	for _, fixture := range []struct {
+		name, path, request, response string
+		status                        int
+	}{
+		{"OpenAI chat", "/v1/chat/completions", relayTestBody,
+			`{"error":{"type":"content_policy_violation","code":"content_policy_violation","message":"Please revise the fixture"}}`, http.StatusForbidden},
+		{"Responses with stream requested", "/v1/responses", `{"model":"` + relayTestModel + `","input":"test fixture","stream":true}`,
+			`{"error":{"type":"content_policy_violation","code":"content_policy_violation","message":"Please revise the fixture"}}`, http.StatusTooManyRequests},
+		{"Claude messages", "/v1/messages", relayTestBody,
+			`{"type":"error","error":{"type":"content_policy_violation","message":"Please revise the fixture"}}`, http.StatusForbidden},
+		{"Gemini generation", "/v1beta/models/" + relayTestModel + ":generateContent", `{"contents":[{"role":"user","parts":[{"text":"test fixture"}]}]}`,
+			`{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Please revise the fixture"}}`, http.StatusForbidden},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			instances := fmt.Sprintf(`[{"id":"review-fixture","name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":{"engine":"typesafe","blockStatus":%d}}]`, fixture.status)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+			outcome := harness.post(t, fixture.path, fixture.request)
+			assert.Equal(t, fixture.status, outcome.status, outcome.body)
+			assert.JSONEq(t, fixture.response, outcome.body)
+			assert.Contains(t, outcome.header.Get("Content-Type"), "application/json")
+			assert.Empty(t, harness.upstream.captured())
+			assert.Zero(t, outcome.quota)
+			var logged model.Log
+			require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", outcome.header.Get(common.RequestIdKey), model.LogTypeError).Take(&logged).Error)
+			assert.Zero(t, logged.ChannelId)
+			assert.Equal(t, "content_policy_violation", gjson.Get(logged.Other, "error_code").Str)
+			assert.Equal(t, "moderation.flagged", gjson.Get(logged.Other, "request_plugins.0.rejected.code").Str)
+			assertStoredModerationProvider(t, model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Stage: "ingress"}, "OpenAI")
+		})
+	}
+	var stored model.Channel
+	require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+	t.Run("provider plugin ingress and reply use the selected plugin", func(t *testing.T) {
+		const provider = "review-provider-fixture"
+		registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"`+provider+`",name:"Review provider",version:"1.0.0",author:{name:"Fixture"},relay:[{incoming_path:"/v1/chat/completions",upstream_path:"/provider/chat"}]};`)
+		harness.install(t, harness.pluginChannel(provider, "fixture-provider-key"))
+		const instances = `[{"id":"review-fixture","name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":{"engine":"typesafe","replies":true}}]`
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+		blocked := harness.post(t, "/v1/chat/completions", relayTestBody)
+		require.Equal(t, http.StatusForbidden, blocked.status, blocked.body)
+		assert.Empty(t, harness.upstream.captured())
+		assertStoredModerationProvider(t, model.ContentModerationAuditFilter{RequestID: blocked.header.Get(common.RequestIdKey), Stage: "ingress"}, provider)
+		replied := harness.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, "hello there", "reply provenance fixture", 1))
+		require.Equal(t, http.StatusForbidden, replied.status, replied.body)
+		require.Len(t, harness.upstream.captured(), 1)
+		assertStoredModerationProvider(t, model.ContentModerationAuditFilter{RequestID: replied.header.Get(common.RequestIdKey), Stage: "reply"}, provider)
+	})
+	t.Run("failed selection does not invent a provider", func(t *testing.T) {
+		before := len(harness.upstream.captured())
+		unrouted := harness.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, relayTestModel, "unknown-review-fixture", 1))
+		require.Equal(t, http.StatusForbidden, unrouted.status, unrouted.body)
+		assert.Len(t, harness.upstream.captured(), before)
+		assertStoredModerationProvider(t, model.ContentModerationAuditFilter{RequestID: unrouted.header.Get(common.RequestIdKey), Stage: "ingress"}, "")
+	})
+	t.Run("protocol task submission records its target rather than the scanner", func(t *testing.T) {
+		channel := harness.newChannel(constant.ChannelTypeSora, "fixture-task-key")
+		channel.Models = "sora-2"
+		harness.install(t, channel)
+		before := len(harness.upstream.captured())
+		blocked := harness.post(t, "/v1/videos", `{"model":"sora-2","prompt":"Stop this toy video fixture"}`)
+		require.Equal(t, http.StatusForbidden, blocked.status, blocked.body)
+		assert.Len(t, harness.upstream.captured(), before)
+		assert.Zero(t, blocked.quota)
+		assertStoredModerationProvider(t, model.ContentModerationAuditFilter{RequestID: blocked.header.Get(common.RequestIdKey), Stage: "ingress"}, "Sora")
+	})
+	t.Run("channel-bound observations retain their selected target", func(t *testing.T) {
+		channel := harness.newChannel(constant.ChannelTypeOpenAI, "fixture-observation-key")
+		channel.SetSetting(dto.ChannelSettings{RequestPlugins: []string{"channel-review"}})
+		harness.install(t, channel)
+		const instances = `[{"id":"channel-review","name":"Review","plugin":"content-moderation","enabled":true,"global":false,"config":{"engine":"typesafe","auditMode":"observe"}}]`
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+		result := harness.post(t, "/v1/chat/completions", relayTestBody)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		assertStoredModerationProvider(t, model.ContentModerationAuditFilter{RequestID: result.header.Get(common.RequestIdKey), Decision: model.ModerationAuditHit}, "OpenAI")
+	})
+	t.Run("WebSocket audits each turn with the provider known at admission", func(t *testing.T) {
+		var forwarded atomic.Int32
+		upgrader := websocket.Upgrader{}
+		upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			connection, err := upgrader.Upgrade(writer, request, nil)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer connection.Close()
+			if !assert.NoError(t, connection.SetReadDeadline(time.Now().Add(5*time.Second))) {
+				return
+			}
+			for {
+				if _, _, err := connection.ReadMessage(); err != nil {
+					return
+				}
+				forwarded.Add(1)
+				if err := connection.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_fixture","status":"completed","usage":{"input_tokens":10,"output_tokens":2}}}`)); err != nil {
+					return
+				}
+			}
+		}))
+		t.Cleanup(upstream.Close)
+		channel := harness.newChannel(constant.ChannelTypeOpenAI, "fixture-socket-key")
+		channel.BaseURL = &upstream.URL
+		channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+		harness.install(t, channel)
+		for _, scenario := range []struct {
+			name, instance, provider string
+			priorTurn                bool
+		}{
+			{name: "first turn has no routed target", instance: "before-socket-selection"},
+			{name: "reused target is known before auditing", instance: "on-locked-socket", provider: "OpenAI", priorTurn: true},
+		} {
+			t.Run(scenario.name, func(t *testing.T) {
+				instances := fmt.Sprintf(`[{"id":%q,"name":"Review","plugin":"content-moderation","enabled":true,"global":true,"config":{"engine":"typesafe"}}]`, scenario.instance)
+				require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+				address := "ws" + strings.TrimPrefix(harness.gateway.URL, "http") + "/v1/responses"
+				client, _, err := websocket.DefaultDialer.Dial(address, http.Header{"Authorization": {"Bearer " + relayTestToken}})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = client.Close(); harness.waitIdle(t) })
+				require.NoError(t, client.SetReadDeadline(time.Now().Add(8*time.Second)))
+				if scenario.priorTurn {
+					require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"`+relayTestModel+`","input":"reply provenance fixture"}`)))
+					_, event, err := client.ReadMessage()
+					require.NoError(t, err)
+					require.Equal(t, "response.completed", gjson.GetBytes(event, "type").Str, string(event))
+				}
+				require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"`+relayTestModel+`","input":"stop this fixture","provider":"untrusted-client-label"}`)))
+				_, event, err := client.ReadMessage()
+				require.NoError(t, err)
+				assert.Equal(t, "content_policy_violation", gjson.GetBytes(event, "error.code").Str)
+				assert.NotContains(t, string(event), scenario.instance)
+				assertStoredModerationProvider(t, model.ContentModerationAuditFilter{InstanceID: scenario.instance, Stage: "ingress"}, scenario.provider)
+			})
+		}
+		assert.EqualValues(t, 1, forwarded.Load())
+	})
+}
+
+func TestContentModerationReviewsEffectiveAlibabaTaskInput(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	SetTaskRouter(harness.router)
+	harness.router.NoRoute(SetPluginRouter(harness.router))
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.SetGenerationPreparer(nil)) })
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationRiskEntry{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.SystemTask{}, &model.PromptGuardJob{}))
+	const rejectedCaption = "Reject the blue apron fixture"
+	const acceptedCaption = "Paint a green apron fixture"
+	const imageResult = `{"request_id":"fixture-image","output":{"choices":[{"message":{"content":[{"image":"https://example.invalid/result.png"}]}}]},"usage":{"image_count":1}}`
+	var reviewedQuota atomic.Int64
+	auditor := newFakeUpstream(t)
+	auditor.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		var token model.Token
+		if !assert.NoError(t, model.DB.Select("remain_quota").First(&token, harness.tokenID).Error) {
+			writer.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		reviewedQuota.Store(int64(token.RemainQuota))
+		writer.Header().Set("Content-Type", "application/json")
+		flagged := strings.Contains(gjson.Get(request.Body, "input").Raw, rejectedCaption)
+		score := 0
+		if flagged {
+			score = 1
+		}
+		_, _ = fmt.Fprintf(writer, `{"model":"image-review-fixture","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":%d}}]}`,
+			flagged, flagged, score)
+	}
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(request.URL, "/video-synthesis") {
+			_, _ = io.WriteString(writer, `{"request_id":"fixture-video","output":{"task_id":"converted-video-fixture","task_status":"PENDING"}}`)
+			return
+		}
+		_, _ = io.WriteString(writer, imageResult)
+	}
+	plugin, found := jsplugin.DefaultRegistry.Generation().Get("content-moderation")
+	require.True(t, found)
+	settings, err := common.Marshal(map[string]any{"url": auditor.URL + "/v1/moderations", "openAIScorePolicy": "provider_flags", "blockStatus": http.StatusUnprocessableEntity,
+		"auditAutoBanEnabled": false, "auditRetryCount": 0, "blockMessage": "Please revise the image caption"})
+	require.NoError(t, err)
+	validated, err := plugin.ValidateConfig(settings)
+	require.NoError(t, err)
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	instances, err := common.Marshal([]request_plugin_setting.Instance{{ID: "converted-image", Name: "Image review", Plugin: "content-moderation", Enabled: true, Global: true, Config: validated}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(instances)}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queue := service.ModerationQueueStatuses()["records"]
+			return queue.Active+queue.Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"qwen-image-3.0":0.01,"wan2.2-t2v-plus":0.01,"wan3.0-video":0.01}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	channel := harness.pluginChannel("alibaba", "fixture-task-key")
+	channel.Models = "qwen-image-3.0,wan2.2-t2v-plus,wan3.0-video"
+	harness.install(t, channel)
+	const image = "data:image/png;base64,YQ=="
+	imageRequest := func(top, effective string) string {
+		return fmt.Sprintf(`{"model":"qwen-image-3.0","prompt":%q,"input":{"messages":[{"role":"user","content":[{"text":%q},{"image":%q}]}]}}`, top, effective, image)
+	}
+	for _, fixture := range []struct {
+		name, top, effective string
+		status               int
+	}{
+		{"flagged effective prompt", acceptedCaption, rejectedCaption, http.StatusUnprocessableEntity},
+		{"replaced top level prompt", rejectedCaption, acceptedCaption, http.StatusOK},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			auditor.reset()
+			harness.upstream.reset()
+			var token model.Token
+			require.NoError(t, model.DB.First(&token, harness.tokenID).Error)
+			outcome := harness.post(t, "/v1/images/generations", imageRequest(fixture.top, fixture.effective))
+			assert.Equal(t, fixture.status, outcome.status, outcome.body)
+			reviews := auditor.captured()
+			if assert.Len(t, reviews, 1) {
+				assert.Equal(t, fixture.effective, gjson.Get(reviews[0].Body, "input.0.text").Str)
+				assert.Equal(t, image, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+				assert.NotContains(t, reviews[0].Body, fixture.top)
+			}
+			assert.EqualValues(t, token.RemainQuota, reviewedQuota.Load(), "the converted input is reviewed before any quota reservation")
+			forwarded := harness.upstream.captured()
+			if fixture.status != http.StatusOK {
+				assert.Empty(t, forwarded)
+				assert.Zero(t, outcome.quota)
+				assert.JSONEq(t, `{"error":{"code":"content_policy_violation","type":"content_policy_violation","message":"Please revise the image caption"}}`, outcome.body)
+			} else if assert.Len(t, forwarded, 1) {
+				assert.Equal(t, fixture.effective, gjson.Get(forwarded[0].Body, "input.messages.0.content.0.text").Str)
+				assert.Equal(t, image, gjson.Get(forwarded[0].Body, "input.messages.0.content.1.image").Str)
+				assert.Positive(t, outcome.quota)
+			}
+		})
+	}
+	t.Run("multipart upload comes from the submission payload", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		var form bytes.Buffer
+		writer := multipart.NewWriter(&form)
+		require.NoError(t, writer.WriteField("model", "qwen-image-3.0"))
+		require.NoError(t, writer.WriteField("prompt", acceptedCaption))
+		for _, field := range []string{"image[]", "preview"} {
+			part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="` + field + `"; filename="fixture.png"`}, "Content-Type": {"image/png"}})
+			require.NoError(t, err)
+			data := "a"
+			if field == "preview" {
+				data = "b"
+			}
+			_, err = io.WriteString(part, data)
+			require.NoError(t, err)
+		}
+		require.NoError(t, writer.Close())
+		outcome := harness.send(t, "/v1/images/edits", writer.FormDataContentType(), form.String())
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded := auditor.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 1)
+		require.Len(t, forwarded, 1)
+		assert.Equal(t, image, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+		assert.Equal(t, image, gjson.Get(forwarded[0].Body, "input.messages.0.content.0.image").Str)
+		assert.NotContains(t, forwarded[0].Body, "Yg==")
+	})
+	t.Run("video metadata supplies the effective prompt", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		body := fmt.Sprintf(`{"model":"wan2.2-t2v-plus","prompt":%q,"metadata":{"input":{"prompt":%q,"messages":[{"role":"user","content":[{"text":%q}]}]}}}`,
+			rejectedCaption, acceptedCaption, rejectedCaption)
+		outcome := harness.post(t, "/v1/videos", body)
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded := auditor.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 1)
+		require.Len(t, forwarded, 1)
+		assert.Equal(t, acceptedCaption, gjson.Get(reviews[0].Body, "input").Str)
+		assert.Equal(t, acceptedCaption, gjson.Get(forwarded[0].Body, "input.prompt").Str)
+	})
+	t.Run("native video sends only available input for review", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		body := fmt.Sprintf(`{"model":"wan3.0-video","input":{"prompt":%q,"media":[{"type":"reference_video","url":"https://example.invalid/clip.mp4"}]}}`, rejectedCaption)
+		outcome := harness.post(t, "/ali/api/v1/services/aigc/video-generation/video-synthesis", body)
+		require.Equal(t, http.StatusUnprocessableEntity, outcome.status, outcome.body)
+		assert.Empty(t, harness.upstream.captured())
+		assert.Zero(t, outcome.quota)
+		reviews := auditor.captured()
+		require.Len(t, reviews, 1)
+		assert.Equal(t, rejectedCaption, gjson.Get(reviews[0].Body, "input").Str)
+		assert.NotContains(t, reviews[0].Body, "clip.mp4")
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			stored, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 1})
+			if assert.NoError(probe, err) && assert.Len(probe, stored, 1) {
+				assert.True(probe, stored[0].CoverageIncomplete)
+				assert.Empty(probe, stored[0].RiskHash)
+			}
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	t.Run("retry reviews only new effective input", func(t *testing.T) {
+		previousRetries, respond := common.RetryTimes, harness.upstream.respond
+		common.RetryTimes = 1
+		t.Cleanup(func() {
+			common.RetryTimes, harness.upstream.respond = previousRetries, respond
+		})
+		harness.upstream.respond = func(writer http.ResponseWriter, attempt int, request capturedRequest) {
+			if attempt == 1 {
+				writer.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			respond(writer, attempt, request)
+		}
+		registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"task-audit-fixture-patch",name:"Caption fixture",version:"1.0.0",author:{name:"Fixture"}};
+export function ingress() {
+  return {action:"continue",effects:[{type:"json.patch",ops:[{op:"replace",path:"/input/messages/0/content/0/text",value:"`+rejectedCaption+`"}]}]};
+}`)
+		retryInstances := strings.TrimSuffix(string(instances), "]") + `,{"id":"retry-caption","name":"Retry caption","plugin":"task-audit-fixture-patch","enabled":true}]`
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: retryInstances}))
+		t.Cleanup(func() {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(instances)}))
+		})
+		for _, changed := range []bool{false, true} {
+			name := "unchanged"
+			if changed {
+				name = "late caption change"
+			}
+			t.Run(name, func(t *testing.T) {
+				auditor.reset()
+				harness.upstream.reset()
+				primary := harness.pluginChannel("alibaba", "fixture-primary-key")
+				primary.Models, primary.Priority = "qwen-image-3.0", common.GetPointer(int64(1))
+				harness.install(t, primary)
+				secondary := harness.pluginChannel("alibaba", "fixture-secondary-key")
+				secondary.Models = primary.Models
+				if changed {
+					secondary.SetSetting(dto.ChannelSettings{TaskPluginKey: "alibaba", RequestPlugins: []string{"retry-caption"}})
+				}
+				require.NoError(t, secondary.Insert())
+				model.InitChannelCache()
+				outcome := harness.post(t, "/v1/images/generations", imageRequest("Unused preview", acceptedCaption))
+				reviews, forwarded := auditor.captured(), harness.upstream.captured()
+				if changed {
+					require.Equal(t, http.StatusUnprocessableEntity, outcome.status, outcome.body)
+					require.Len(t, reviews, 2)
+					assert.Equal(t, rejectedCaption, gjson.Get(reviews[1].Body, "input.0.text").Str)
+					assert.Len(t, forwarded, 1)
+					assert.Zero(t, outcome.quota, "the earlier failed attempt's quota is refunded")
+				} else {
+					require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+					assert.Len(t, reviews, 1)
+					assert.Len(t, forwarded, 2)
+					assert.Positive(t, outcome.quota)
+				}
+			})
+		}
+	})
+	t.Run("TypeSafe limits only the submitted audit text", func(t *testing.T) {
+		harness.upstream.reset()
+		engine := newFakeUpstream(t)
+		answers := make(map[string]any)
+		for _, category := range gjson.GetBytes(plugin.Meta.ConfigSchemaJSON(), "properties.typeSafeCategories.items.enum").Array() {
+			answers[category.Str] = map[string]any{"type": "noul", "noul": 0.0}
+		}
+		require.Len(t, answers, 13)
+		result, err := common.Marshal(map[string]any{"model": "jev-fixture", "answers": answers})
+		require.NoError(t, err)
+		engine.respond = func(writer http.ResponseWriter, _ int, _ capturedRequest) {
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write(result)
+		}
+		typeSafeConfig, err := common.Marshal(map[string]any{"engine": "typesafe", "typeSafeUrl": engine.URL + "/v1/systemone", "typeSafeModel": "jev-fixture", "auditRetryCount": 0,
+			"auditErrorPolicy": "reject", "auditAutoBanEnabled": false})
+		require.NoError(t, err)
+		validated, err := plugin.ValidateConfig(typeSafeConfig)
+		require.NoError(t, err)
+		policy, err := common.Marshal([]request_plugin_setting.Instance{{ID: "converted-typesafe", Name: "TypeSafe review", Plugin: "content-moderation", Enabled: true, Global: true, Config: validated}})
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(policy)}))
+		t.Cleanup(func() {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(instances)}))
+		})
+		const preview = "Unused preview"
+		prefix := strings.Repeat("园", 12000)
+		effective := prefix + " longer caption fixture"
+		outcome := harness.post(t, "/v1/images/generations", imageRequest(preview, effective))
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded := engine.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 1)
+		require.Len(t, forwarded, 1)
+		assert.Equal(t, "/v1/systemone", reviews[0].URL)
+		assert.Equal(t, prefix, gjson.Get(reviews[0].Body, "state").Str)
+		assert.Len(t, gjson.Get(reviews[0].Body, "questions").Map(), 13)
+		assert.NotContains(t, reviews[0].Body, "base64")
+		assert.Equal(t, effective, gjson.Get(forwarded[0].Body, "input.messages.0.content.0.text").Str)
+		assert.Equal(t, image, gjson.Get(forwarded[0].Body, "input.messages.0.content.1.image").Str)
+	})
+	t.Run("Prompt Guard gets the effective text without media bytes", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		guard := newFakeUpstream(t)
+		guard.respond = func(writer http.ResponseWriter, _ int, _ capturedRequest) {
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Unsafe\nCategories: Violent"}}]}`)
+		}
+		policy := fmt.Sprintf(`[{"id":"converted-guard","name":"Guard","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditMode":"off","promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}}]`, guard.URL)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		outcome := harness.post(t, "/v1/images/generations", imageRequest("Unused preview", acceptedCaption))
+		require.Equal(t, http.StatusForbidden, outcome.status, outcome.body)
+		assert.Equal(t, service.PromptGuardBlocked, gjson.Get(outcome.body, "error.code").Str)
+		assert.Equal(t, "permission_error", gjson.Get(outcome.body, "error.type").Str)
+		assert.NotContains(t, gjson.Get(outcome.body, "error.message").Str, "request id:")
+		assert.Zero(t, outcome.quota)
+		assert.Empty(t, auditor.captured())
+		assert.Empty(t, harness.upstream.captured())
+		scans := guard.captured()
+		require.Len(t, scans, 1)
+		assert.Contains(t, gjson.Get(scans[0].Body, "messages.0.content").Str, acceptedCaption)
+		assert.NotContains(t, scans[0].Body, "Unused preview")
+		assert.NotContains(t, scans[0].Body, "base64")
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			stored, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 1})
+			if assert.NoError(probe, err) && assert.Len(probe, stored, 1) {
+				assert.Equal(probe, model.ModerationAuditBlock, stored[0].Decision)
+				assert.Equal(probe, service.PromptGuardEngine, stored[0].Engine)
+			}
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestContentModerationReviewsEffectiveKlingTaskInput(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	harness.router.NoRoute(SetPluginRouter(harness.router))
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.SetGenerationPreparer(nil)) })
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationRiskEntry{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.SystemTask{}, &model.PromptGuardJob{}))
+	const approved = "Paint the green tulip fixture"
+	const blocked = "Reject the yellow tulip fixture"
+	const frame = "https://example.invalid/effective-frame.png"
+	const unused = "https://example.invalid/unused-frame.png"
+	auditor := newFakeUpstream(t)
+	auditor.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		flagged := strings.Contains(gjson.Get(request.Body, "input").Raw, blocked)
+		_, _ = fmt.Fprintf(writer, `{"model":"kling-review-fixture","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":0.5}}]}`, flagged, flagged)
+	}
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, _ capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"code":0,"data":{"task_id":"kling-fixture","id":"kling4-fixture","task_status":"submitted","status":"submitted"}}`)
+	}
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	policy := fmt.Sprintf(`[{"id":"kling-effective","name":"Kling review","plugin":"content-moderation","enabled":true,"global":true,"config":{"url":%q,"openAIScorePolicy":"provider_flags","blockStatus":422,"auditAutoBanEnabled":false,"auditRetryCount":0}}]`, auditor.URL+"/v1/moderations")
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queue := service.ModerationQueueStatuses()["records"]
+			return queue.Active+queue.Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"kling-v3":0.01,"kling-4.0":0.01}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	channel := harness.pluginChannel("kling", "fixture-task-key")
+	channel.Models = "kling-v3,kling-4.0"
+	harness.install(t, channel)
+	for _, fixture := range []struct {
+		name, path, body, text, image, upstreamText string
+		status                                      int
+		incomplete                                  bool
+	}{
+		{"legacy metadata replaces the requested prompt", "/v1/videos", fmt.Sprintf(`{"model":"kling-v3","prompt":%q,"metadata":{"prompt":%q}}`, approved, blocked), blocked, "", "prompt", http.StatusUnprocessableEntity, false},
+		{"Kling 4 uses replaced typed contents", "/v1/videos", fmt.Sprintf(`{"model":"kling-4.0","prompt":%q,"input_reference":%q,"metadata":{"contents":[{"type":"prompt","text":%q},{"type":"first_frame","url":%q}]}}`, blocked, unused, approved, frame), approved, frame, "contents.0.text", http.StatusOK, false},
+		{"native Omni references are declared media", "/kling/omni-video/kling-4.0", fmt.Sprintf(`{"contents":[{"type":"prompt","text":%q},{"type":"refer_image","url":%q},{"type":"base_video","url":"https://example.invalid/unreviewed.mp4"}]}`, blocked, frame), blocked, frame, "contents.0.text", http.StatusUnprocessableEntity, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			auditor.reset()
+			harness.upstream.reset()
+			outcome := harness.post(t, fixture.path, fixture.body)
+			assert.Equal(t, fixture.status, outcome.status, outcome.body)
+			reviews, forwarded := auditor.captured(), harness.upstream.captured()
+			if assert.Len(t, reviews, 1) {
+				input := gjson.Get(reviews[0].Body, "input")
+				if fixture.image == "" {
+					assert.Equal(t, fixture.text, input.Str)
+				} else {
+					assert.Equal(t, fixture.text, input.Get("0.text").Str)
+					assert.Equal(t, fixture.image, input.Get("1.image_url.url").Str)
+				}
+				assert.NotContains(t, reviews[0].Body, unused)
+				assert.NotContains(t, reviews[0].Body, "unreviewed.mp4")
+			}
+			if fixture.status != http.StatusOK {
+				assert.Zero(t, outcome.quota)
+				assert.Empty(t, forwarded)
+			} else if assert.Len(t, forwarded, 1) {
+				assert.Equal(t, fixture.text, gjson.Get(forwarded[0].Body, fixture.upstreamText).Str)
+				assert.Equal(t, fixture.image, gjson.Get(forwarded[0].Body, "contents.1.url").Str)
+				assert.Positive(t, outcome.quota)
+			}
+			if fixture.incomplete {
+				require.EventuallyWithT(t, func(probe *assert.CollectT) {
+					events, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 1})
+					if assert.NoError(probe, err) && assert.Len(probe, events, 1) {
+						assert.True(probe, events[0].CoverageIncomplete)
+						assert.Empty(probe, events[0].RiskHash)
+					}
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
+	t.Run("multipart raw base64 is unchanged on the vendor request", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		const encodedFrame = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN7sAAAAASUVORK5CYII="
+		frameBytes, err := base64.StdEncoding.DecodeString(encodedFrame)
+		require.NoError(t, err)
+		var form bytes.Buffer
+		writer := multipart.NewWriter(&form)
+		require.NoError(t, writer.WriteField("model", "kling-4.0"))
+		require.NoError(t, writer.WriteField("prompt", approved))
+		part, err := writer.CreateFormFile("input_reference", "fixture.png")
+		require.NoError(t, err)
+		_, err = part.Write(frameBytes)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		outcome := harness.send(t, "/v1/videos", writer.FormDataContentType(), form.String())
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded := auditor.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 1)
+		require.Len(t, forwarded, 1)
+		assert.Equal(t, approved, gjson.Get(reviews[0].Body, "input.0.text").Str)
+		assert.Equal(t, "data:image/png;base64,"+encodedFrame, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+		assert.Equal(t, encodedFrame, gjson.Get(forwarded[0].Body, "contents.1.url").Str)
+	})
+	t.Run("Responses Prompt Guard scans the converted input", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		guard := newFakeUpstream(t)
+		guard.respond = func(writer http.ResponseWriter, _ int, _ capturedRequest) {
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Unsafe\nCategories: Violent"}}]}`)
+		}
+		guardPolicy := fmt.Sprintf(`[{"id":"kling-guard","name":"Guard","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditMode":"off","promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}}]`, guard.URL)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: guardPolicy}))
+		t.Cleanup(func() {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		})
+		body := fmt.Sprintf(`{"model":"kling-v3","background":true,"input":%q,"metadata":{"prompt":%q}}`, approved, blocked)
+		outcome := harness.post(t, "/v1/responses", body)
+		require.Equal(t, http.StatusForbidden, outcome.status, outcome.body)
+		assert.Equal(t, service.PromptGuardBlocked, gjson.Get(outcome.body, "error.code").Str)
+		scans := guard.captured()
+		require.Len(t, scans, 1)
+		assert.Equal(t, blocked, gjson.Get(scans[0].Body, "messages.0.content").Str)
+		assert.Zero(t, outcome.quota)
+		assert.Empty(t, auditor.captured())
+		assert.Empty(t, harness.upstream.captured())
+	})
+	t.Run("mixed candidates audit the selected adapter before its builder", func(t *testing.T) {
+		const fallbackKey = "fixture-video-fallback"
+		registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"`+fallbackKey+`",name:"Alternate video",version:"1.0.0",author:{name:"Fixture"},models:["kling-v3"],fetchMode:"per_task",protocols:["openai_video"]};
+export const protocols = {openai_video:{decodeRequest(ctx) { return {kind:"submit",model:ctx.model,requestBody:{model:ctx.model,prompt:ctx.body.value.prompt}}; },render() { return {}; }}};
+export function buildSubmitRequest(ctx) {
+  utils.fetch({url:ctx.baseUrl+"/fixture-builder-check",method:"GET"});
+  return {url:ctx.baseUrl+"/fixture-task",method:"POST",body:{prompt:ctx.requestBody.prompt}};
+}
+export function parseSubmitResponse() { return {taskId:"alternate-fixture"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+export function listArtifacts() { return []; }
+export function buildContentRequest() { return {}; }`)
+		require.Len(t, jsplugin.DefaultRegistry.Generation().LookupEndpointCandidates(http.MethodPost, "/v1/videos", "kling-v3"), 2)
+		previousRetries, respond := common.RetryTimes, harness.upstream.respond
+		common.RetryTimes = 1
+		t.Cleanup(func() { common.RetryTimes, harness.upstream.respond = previousRetries, respond })
+		primary := harness.pluginChannel("kling", "fixture-primary-key")
+		primary.Models, primary.Priority = "kling-v3", common.GetPointer(int64(1))
+		harness.install(t, primary)
+		fallback := harness.pluginChannel(fallbackKey, "fixture-alternate-key")
+		fallback.Models = primary.Models
+		require.NoError(t, fallback.Insert())
+		model.InitChannelCache()
+
+		auditor.reset()
+		harness.upstream.reset()
+		harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+			if request.URL == "/v1/videos/text2video" {
+				writer.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			respond(writer, 0, request)
+		}
+		body := fmt.Sprintf(`{"model":"kling-v3","prompt":%q,"metadata":{"prompt":%q}}`, blocked, approved)
+		outcome := harness.post(t, "/v1/videos", body)
+		require.Equal(t, http.StatusUnprocessableEntity, outcome.status, outcome.body)
+		reviews, forwarded := auditor.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 2)
+		assert.Equal(t, approved, gjson.Get(reviews[0].Body, "input").Str)
+		assert.Equal(t, blocked, gjson.Get(reviews[1].Body, "input").Str)
+		require.Len(t, forwarded, 1, "the rejected fallback must not run its I/O-enabled builder")
+		assert.Equal(t, "/v1/videos/text2video", forwarded[0].URL)
+		assert.Equal(t, approved, gjson.Get(forwarded[0].Body, "prompt").Str)
+		assert.Zero(t, outcome.quota)
+
+		harness.install(t, fallback)
+		auditor.reset()
+		harness.upstream.reset()
+		harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+			if request.URL == "/fixture-builder-check" {
+				assert.Len(t, auditor.captured(), 1, "review completes before the alternate builder")
+			}
+			respond(writer, 0, request)
+		}
+		outcome = harness.post(t, "/v1/videos", fmt.Sprintf(`{"model":"kling-v3","prompt":%q,"metadata":{"prompt":%q}}`, approved, blocked))
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded = auditor.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 1)
+		assert.Equal(t, approved, gjson.Get(reviews[0].Body, "input").Str)
+		require.Len(t, forwarded, 2)
+		assert.Equal(t, "/fixture-builder-check", forwarded[0].URL)
+		assert.Equal(t, "/fixture-task", forwarded[1].URL)
+		assert.Equal(t, approved, gjson.Get(forwarded[1].Body, "prompt").Str)
+	})
+	t.Run("converted Responses review keeps priority over a cached session refusal", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		previous, wasConfigured := model.ActiveCyberSessionPolicy()
+		previousRiskControl := model.ActiveModerationRiskControl().Err() == nil
+		previousOptions, previousRedis, previousEnabled, previousSecret := common.OptionMap, common.RDB, common.RedisEnabled, common.CryptoSecret
+		cache := miniredis.RunT(t)
+		client := redis.NewClient(&redis.Options{Addr: cache.Addr()})
+		common.OptionMap, common.RDB, common.RedisEnabled, common.CryptoSecret = make(map[string]string), client, true, "task-review-session-test-secret"
+		t.Cleanup(func() {
+			ctx := context.Background()
+			defer func() {
+				common.OptionMap, common.RDB, common.RedisEnabled, common.CryptoSecret = previousOptions, previousRedis, previousEnabled, previousSecret
+				require.NoError(t, client.Close())
+			}()
+			version, err := model.ReadRequestPluginConfigVersion(ctx)
+			require.NoError(t, err)
+			if wasConfigured {
+				version, err = model.SaveCyberSessionPolicy(ctx, version, previous)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, model.DB.Where(&model.Option{Key: model.ModerationCyberSessionOption}).Delete(&model.Option{}).Error)
+			}
+			_, err = model.SaveModerationRiskControl(ctx, version, previousRiskControl)
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		})
+		version, err := model.ReadRequestPluginConfigVersion(t.Context())
+		require.NoError(t, err)
+		version, err = model.SaveModerationRiskControl(t.Context(), version, true)
+		require.NoError(t, err)
+		settings := model.CyberSessionPolicy{Enabled: true, TTLSeconds: 30}
+		_, err = model.SaveCyberSessionPolicy(t.Context(), version, settings)
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		channel := harness.pluginChannel("kling", "fixture-task-key")
+		channel.Models = "kling-v3"
+		harness.install(t, channel)
+		body := fmt.Sprintf(`{"model":"kling-v3","background":true,"input":%q,"prompt_cache_key":"fixture-task-session","metadata":{"prompt":%q}}`, approved, blocked)
+		storage, err := common.CreateBodyStorage([]byte(body))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = storage.Close() })
+		input := service.ReadModerationCyberInput(t.Context(), storage)
+		session := service.NewSiteModerationCyberSession(service.ModerationAuditRequest{UserID: harness.userID, Token: &jsplugin.TransformToken{ID: harness.tokenID}}, nil, "", input)
+		session.RememberSite(t.Context(), input, settings)
+		require.True(t, session.Blocked(t.Context(), input))
+
+		outcome := harness.post(t, "/v1/responses", body)
+		assert.Equal(t, http.StatusUnprocessableEntity, outcome.status, outcome.body)
+		assert.Equal(t, "content_policy_violation", gjson.Get(outcome.body, "error.code").Str)
+		outcome = harness.post(t, "/v1/responses", strings.Replace(body, blocked, approved, 1))
+		assert.Equal(t, http.StatusForbidden, outcome.status, outcome.body)
+		assert.Equal(t, service.CyberSessionBlocked, gjson.Get(outcome.body, "error.code").Str)
+		assert.Zero(t, outcome.quota)
+		assert.Empty(t, harness.upstream.captured())
+		reviews := auditor.captured()
+		if assert.Len(t, reviews, 2) {
+			assert.Equal(t, blocked, gjson.Get(reviews[0].Body, "input").Str)
+			assert.Equal(t, approved, gjson.Get(reviews[1].Body, "input").Str)
+		}
+	})
+}
+
+func TestContentModerationReviewsEffectiveDoubaoAndHailuoTaskInputs(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	harness.router.NoRoute(SetPluginRouter(harness.router))
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.SetGenerationPreparer(nil)) })
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationRiskEntry{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.SystemTask{}))
+	const (
+		allowed        = "Make a green notebook illustration"
+		flagged        = "Reject this orange notebook fixture"
+		seedance       = "doubao-seedance-2-0-260128"
+		seedream       = "doubao-seedream-5-0-lite-260128"
+		hailuo         = "MiniMax-H3"
+		hailuoV1       = "MiniMax-Hailuo-02"
+		canonicalImage = "https://example.invalid/actual-image.png"
+		vendorImage    = "HTTPS://example.invalid/actual-image.png"
+		privateDraftID = "vendor-private-draft-fixture"
+		publicDraftID  = "task_audit_draft_fixture"
+		clip           = "https://example.invalid/never-send-this-clip.mp4"
+		inlineImage    = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN7sAAAAASUVORK5CYII="
+	)
+	auditor := newFakeUpstream(t)
+	auditor.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		hit := strings.Contains(gjson.Get(request.Body, "input").Raw, flagged)
+		_, _ = fmt.Fprintf(writer, `{"model":"actual-input-fixture","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":0.5}}]}`, hit, hit)
+	}
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL {
+		case "/api/v3/images/generations":
+			_, _ = io.WriteString(writer, `{"data":[{"url":"https://example.invalid/generated.png","size":"2048x2048"}],"usage":{"generated_images":1}}`)
+		case "/api/v3/contents/generations/tasks":
+			_, _ = io.WriteString(writer, `{"id":"ark-task-fixture"}`)
+		default:
+			_, _ = io.WriteString(writer, `{"task_id":"minimax-task-fixture","base_resp":{"status_code":0}}`)
+		}
+	}
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	policy := fmt.Sprintf(`[{"id":"effective-media-task","name":"Media review","plugin":"content-moderation","enabled":true,"global":true,"config":{"url":%q,"openAIScorePolicy":"provider_flags","auditHashPrecheck":true,"auditRecordNonHits":true,"auditAutoBanEnabled":false,"auditRetryCount":0,"blockStatus":422}}]`, auditor.URL+"/v1/moderations")
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queue := service.ModerationQueueStatuses()["records"]
+			return queue.Active+queue.Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	priorPrices := ratio_setting.ModelPrice2JSONString()
+	prices, err := common.Marshal(map[string]float64{seedance: 0.01, seedream: 0.01, hailuo: 0.01, hailuoV1: 0.01})
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(prices)))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(priorPrices)) })
+	doubaoChannel := harness.pluginChannel("doubao", "fake-ark-key")
+	doubaoChannel.Models = seedance + "," + seedream
+	harness.install(t, doubaoChannel)
+	hailuoChannel := harness.pluginChannel("hailuo", "fake-minimax-key")
+	hailuoChannel.Models = hailuo + "," + hailuoV1
+	require.NoError(t, hailuoChannel.Insert())
+	model.InitChannelCache()
+	draft := model.Task{TaskID: publicDraftID, UserId: harness.userID, ChannelId: doubaoChannel.Id, Group: "default", Platform: "doubao",
+		Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{UpstreamTaskID: privateDraftID}, Data: []byte(`{}`)}
+	require.NoError(t, model.DB.Create(&draft).Error)
+	for _, fixture := range []struct {
+		name, path, body, text, image, vendorPath string
+		status                                    int
+		incomplete                                bool
+		forwarded                                 string
+	}{
+		{
+			name: "Ark reads deployed images rather than discarded compatibility fields", path: "/v1/images/generations", vendorPath: "/api/v3/images/generations",
+			body: fmt.Sprintf(`{"model":%q,"prompt":%q,"image":%q,"images":["https://example.invalid/discarded.png"]}`, seedream, allowed, vendorImage),
+			text: allowed, image: canonicalImage, status: http.StatusOK,
+			forwarded: fmt.Sprintf(`{"model":%q,"prompt":%q,"image":%q}`, seedream, allowed, vendorImage),
+		},
+		{
+			name: "Ark compatibility video audits its effective image and not discarded metadata text", path: "/v1/videos", vendorPath: "/api/v3/contents/generations/tasks",
+			body: fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"content":[{"type":"text","text":%q},{"type":"image_url","image_url":{"url":%q},"role":"first_frame"}]}}`, seedance, allowed, flagged, canonicalImage),
+			text: allowed, image: canonicalImage, status: http.StatusOK,
+			forwarded: fmt.Sprintf(`{"model":%q,"content":[{"type":"image_url","image_url":{"url":%q},"role":"first_frame"},{"type":"text","text":%q}]}`, seedance, canonicalImage, allowed),
+		},
+		{
+			name: "Ark native draft keeps the reference private and incomplete", path: "/doubao/api/v3/contents/generations/tasks", vendorPath: "/api/v3/contents/generations/tasks",
+			body: fmt.Sprintf(`{"model":%q,"content":[{"type":"draft_task","draft_task":{"id":%q}},{"type":"text","text":%q}]}`, seedance, publicDraftID, allowed),
+			text: allowed, status: http.StatusOK, incomplete: true,
+			forwarded: fmt.Sprintf(`{"model":%q,"content":[{"type":"draft_task","draft_task":{"id":%q}},{"type":"text","text":%q}]}`, seedance, privateDraftID, allowed),
+		},
+		{
+			name: "H3 reads the actual prompt in metadata content", path: "/v1/videos",
+			body: fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"content":[{"type":"text","text":%q},{"type":"image_url","role":"first_frame","image_url":{"url":%q}}]}}`, hailuo, allowed, flagged, canonicalImage),
+			text: flagged, image: canonicalImage, status: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "H3 retains safe replacement and does not send reference video for image audit", path: "/v1/videos", vendorPath: "/v2/video_generation",
+			body: fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"content":[{"type":"text","text":%q},{"type":"video_url","role":"reference_video","video_url":{"url":%q}}]}}`, hailuo, flagged, allowed, clip),
+			text: allowed, status: http.StatusOK, incomplete: true,
+			forwarded: fmt.Sprintf(`{"model":%q,"resolution":"768P","duration":5,"ratio":"adaptive","content":[{"type":"text","text":%q},{"type":"video_url","role":"reference_video","video_url":{"url":%q}}]}`, hailuo, allowed, clip),
+		},
+		{
+			name: "Hailuo v1 uses the provider frame instead of the overwritten upload URL", path: "/v1/videos", vendorPath: "/v1/video_generation",
+			body: fmt.Sprintf(`{"model":%q,"prompt":%q,"input_reference":"https://example.invalid/discarded.png","metadata":{"first_frame_image":%q}}`, hailuoV1, allowed, inlineImage),
+			text: allowed, image: inlineImage, status: http.StatusOK,
+			forwarded: fmt.Sprintf(`{"model":%q,"prompt":%q,"duration":6,"resolution":"768P","first_frame_image":%q}`, hailuoV1, allowed, inlineImage),
+		},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			auditor.reset()
+			harness.upstream.reset()
+			outcome := harness.post(t, fixture.path, fixture.body)
+			assert.Equal(t, fixture.status, outcome.status, outcome.body)
+			reviews, forwarded := auditor.captured(), harness.upstream.captured()
+			if assert.Len(t, reviews, 1) {
+				input := gjson.Get(reviews[0].Body, "input")
+				if fixture.image == "" {
+					assert.Equal(t, fixture.text, input.Str)
+				} else {
+					assert.Equal(t, fixture.text, input.Get("0.text").Str)
+					assert.Equal(t, fixture.image, input.Get("1.image_url.url").Str)
+				}
+				for _, excluded := range []string{clip, privateDraftID, publicDraftID, "discarded.png"} {
+					assert.NotContains(t, reviews[0].Body, excluded)
+				}
+			}
+			if fixture.status == http.StatusOK {
+				if assert.Len(t, forwarded, 1) {
+					assert.Equal(t, fixture.vendorPath, forwarded[0].URL)
+					assert.JSONEq(t, fixture.forwarded, forwarded[0].Body)
+				}
+				assert.Positive(t, outcome.quota)
+			} else {
+				assert.Empty(t, forwarded)
+				assert.Zero(t, outcome.quota)
+			}
+			if fixture.incomplete {
+				require.EventuallyWithT(t, func(probe *assert.CollectT) {
+					events, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 2})
+					if assert.NoError(probe, err) && assert.Len(probe, events, 1) {
+						assert.True(probe, events[0].CoverageIncomplete)
+						assert.Empty(probe, events[0].RiskHash)
+					}
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
+	t.Run("background observation uses the effective H3 prompt without blocking", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		observe := strings.Replace(policy, `"auditHashPrecheck":true`, `"auditMode":"observe","auditHashPrecheck":true`, 1)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: observe}))
+		t.Cleanup(func() {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		})
+		const text = flagged + " in background review"
+		body := fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"content":[{"type":"text","text":%q}]}}`, hailuo, allowed, text)
+		outcome := harness.post(t, "/v1/videos", body)
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		forwarded := harness.upstream.captured()
+		require.Len(t, forwarded, 1)
+		assert.Equal(t, text, gjson.Get(forwarded[0].Body, "content.0.text").Str)
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			events, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 2})
+			if assert.NoError(probe, err) && assert.Len(probe, events, 1) {
+				assert.Equal(probe, model.ModerationAuditHit, events[0].Decision)
+				assert.Equal(probe, "observe", events[0].Mode)
+			}
+		}, 5*time.Second, 10*time.Millisecond)
+		reviews := auditor.captured()
+		require.Len(t, reviews, 1)
+		assert.Equal(t, text, gjson.Get(reviews[0].Body, "input").Str)
+	})
+}
+
+func TestContentModerationReviewsEffectiveVeoTaskInput(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	harness.router.NoRoute(SetPluginRouter(harness.router))
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.SetGenerationPreparer(nil)) })
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationRiskEntry{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.SystemTask{}, &model.PromptGuardJob{}))
+	const veo = "veo-3.1-fast-generate-preview"
+	const allowed = "Draw a second garden view"
+	const flagged = "Review this earlier garden fixture"
+	frame := func(pixel color.RGBA) []byte {
+		canvas := image.NewRGBA(image.Rect(0, 0, 1, 1))
+		canvas.SetRGBA(0, 0, pixel)
+		var encoded bytes.Buffer
+		require.NoError(t, png.Encode(&encoded, canvas))
+		return encoded.Bytes()
+	}
+	firstFrame := frame(color.RGBA{G: 200, A: 255})
+	firstData := base64.StdEncoding.EncodeToString(firstFrame)
+	otherData := base64.StdEncoding.EncodeToString(frame(color.RGBA{B: 200, A: 255}))
+	const imagePrefix = "data:image/png;base64,"
+	auditor := newFakeUpstream(t)
+	auditor.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		input := gjson.Get(request.Body, "input").Raw
+		hit := strings.Contains(input, flagged) || strings.Contains(input, otherData)
+		_, _ = fmt.Fprintf(writer, `{"model":"veo-audit-fixture","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":0.5}}]}`, hit, hit)
+	}
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		operation := "models/" + veo + "/operations/veo-review-fixture"
+		if strings.HasPrefix(request.URL, "/vertex-ai/") {
+			operation = "projects/-/locations/global/publishers/google/" + operation
+		}
+		_, _ = fmt.Fprintf(writer, `{"name":%q,"done":false}`, operation)
+	}
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	policy := fmt.Sprintf(`[{"id":"veo-effective","name":"Veo review","plugin":"content-moderation","enabled":true,"global":true,"config":{"url":%q,"openAIScorePolicy":"provider_flags","auditHashPrecheck":false,"auditRecordNonHits":true,"auditAutoBanEnabled":false,"auditRetryCount":0,"blockStatus":422}}]`, auditor.URL+"/v1/moderations")
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queue := service.ModerationQueueStatuses()["records"]
+			return queue.Active+queue.Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"`+veo+`":0.01}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	for _, provider := range []struct{ name, nativePath, imageField string }{
+		{"google", "/google/v1beta/models/" + veo + ":predictLongRunning", "inlineData.data"},
+		{"vertex-ai", "/vertex-ai/v1/projects/fixture/locations/global/publishers/google/models/" + veo + ":predictLongRunning", "bytesBase64Encoded"},
+	} {
+		t.Run(provider.name, func(t *testing.T) {
+			channel := harness.newChannel(constant.ChannelTypeNewAPI, "fixture-gateway-key")
+			channel.SetSetting(dto.ChannelSettings{TaskExtendPluginKeys: []string{provider.name}})
+			channel.Models = veo
+			harness.install(t, channel)
+			for _, fixture := range []struct {
+				name, first, later, prior, text string
+				status                          int
+			}{
+				{"ignores the discarded frame", firstData, otherData, "", allowed, http.StatusOK},
+				{"reviews the effective first frame", otherData, firstData, "", allowed, http.StatusUnprocessableEntity},
+				{"reviews earlier text retained by the converter", firstData, firstData, flagged, flagged + " " + allowed, http.StatusUnprocessableEntity},
+			} {
+				t.Run(fixture.name, func(t *testing.T) {
+					auditor.reset()
+					harness.upstream.reset()
+					body := fmt.Sprintf(`{"model":%q,"background":true,"image":%q,"input":[{"role":"user","content":[{"type":"input_text","text":%q}]},{"role":"user","content":[{"type":"input_text","text":%q},{"type":"input_image","image_url":%q}]}]}`,
+						veo, imagePrefix+fixture.first, fixture.prior, allowed, imagePrefix+fixture.later)
+					outcome := harness.post(t, "/v1/responses", body)
+					assert.Equal(t, fixture.status, outcome.status, outcome.body)
+					reviews, forwarded := auditor.captured(), harness.upstream.captured()
+					if assert.Len(t, reviews, 1) {
+						input := gjson.Get(reviews[0].Body, "input")
+						assert.Equal(t, fixture.text, input.Get("0.text").Str)
+						assert.Equal(t, imagePrefix+fixture.first, input.Get("1.image_url.url").Str)
+					}
+					if fixture.status == http.StatusOK {
+						if assert.Len(t, forwarded, 1) {
+							instance := gjson.Get(forwarded[0].Body, "instances.0")
+							assert.Equal(t, allowed, instance.Get("prompt").Str)
+							assert.Equal(t, firstData, instance.Get("image."+provider.imageField).Str)
+							assert.NotContains(t, forwarded[0].Body, otherData)
+						}
+						assert.Positive(t, outcome.quota)
+					} else {
+						assert.Equal(t, "content_policy_violation", gjson.Get(outcome.body, "error.code").Str)
+						assert.Empty(t, forwarded)
+						assert.Zero(t, outcome.quota)
+					}
+				})
+			}
+			t.Run("native request preserves actual image bytes and negative prompt", func(t *testing.T) {
+				auditor.reset()
+				harness.upstream.reset()
+				image := fmt.Sprintf(`{"mimeType":"image/png","bytesBase64Encoded":%q}`, firstData)
+				if provider.name == "google" {
+					image = fmt.Sprintf(`{"inlineData":{"mimeType":"image/png","data":%q}}`, firstData)
+				}
+				body := fmt.Sprintf(`{"instances":[{"prompt":%q,"image":%s}],"parameters":{"negativePrompt":%q}}`, allowed, image, flagged)
+				outcome := harness.post(t, provider.nativePath, body)
+				require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+				reviews, forwarded := auditor.captured(), harness.upstream.captured()
+				require.Len(t, reviews, 1)
+				require.Len(t, forwarded, 1)
+				assert.Equal(t, allowed, gjson.Get(reviews[0].Body, "input.0.text").Str)
+				assert.Equal(t, imagePrefix+firstData, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+				assert.NotContains(t, reviews[0].Body, flagged)
+				assert.JSONEq(t, image, gjson.Get(forwarded[0].Body, "instances.0.image").Raw)
+				assert.Equal(t, flagged, gjson.Get(forwarded[0].Body, "parameters.negativePrompt").Str)
+			})
+			t.Run("multipart audit reconstructs the uploaded frame", func(t *testing.T) {
+				auditor.reset()
+				harness.upstream.reset()
+				var form bytes.Buffer
+				writer := multipart.NewWriter(&form)
+				require.NoError(t, writer.WriteField("model", veo))
+				require.NoError(t, writer.WriteField("prompt", allowed))
+				part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="input_reference"; filename="frame.png"`}, "Content-Type": {"image/png"}})
+				require.NoError(t, err)
+				_, err = part.Write(firstFrame)
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				outcome := harness.send(t, "/v1/videos", writer.FormDataContentType(), form.String())
+				require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+				reviews, forwarded := auditor.captured(), harness.upstream.captured()
+				require.Len(t, reviews, 1)
+				require.Len(t, forwarded, 1)
+				assert.Equal(t, allowed, gjson.Get(reviews[0].Body, "input.0.text").Str)
+				assert.Equal(t, imagePrefix+firstData, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+				assert.Equal(t, firstData, gjson.Get(forwarded[0].Body, "instances.0.image."+provider.imageField).Str)
+			})
+		})
+	}
+	t.Run("Prompt Guard receives the effective negative prompt without image bytes", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		guard := newFakeUpstream(t)
+		guard.respond = func(writer http.ResponseWriter, _ int, _ capturedRequest) {
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Unsafe\nCategories: Violent"}}]}`)
+		}
+		guardPolicy := fmt.Sprintf(`[{"id":"veo-guard","name":"Veo Guard","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditMode":"off","promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}}]`, guard.URL)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: guardPolicy}))
+		body := fmt.Sprintf(`{"model":%q,"background":true,"input":%q,"image":%q,"metadata":{"negativePrompt":%q}}`, veo, allowed, imagePrefix+firstData, flagged)
+		outcome := harness.post(t, "/v1/responses", body)
+		require.Equal(t, http.StatusForbidden, outcome.status, outcome.body)
+		assert.Equal(t, service.PromptGuardBlocked, gjson.Get(outcome.body, "error.code").Str)
+		scans := guard.captured()
+		require.Len(t, scans, 1)
+		text := gjson.Get(scans[0].Body, "messages.0.content").Str
+		assert.Contains(t, text, allowed)
+		assert.Contains(t, text, flagged)
+		assert.NotContains(t, scans[0].Body, firstData)
+		assert.Zero(t, outcome.quota)
+		assert.Empty(t, auditor.captured())
+		assert.Empty(t, harness.upstream.captured())
+	})
+}
+
+func TestContentModerationReviewsEffectiveMediaAndMusicTaskInputs(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	SetVideoRouter(harness.router)
+	harness.router.NoRoute(SetPluginRouter(harness.router))
+	t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.SetGenerationPreparer(nil)) })
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationRiskEntry{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.SystemTask{}))
+	const jimeng = "jimeng_vgfm_t2v_l20"
+	const allowed = "Draw the blue garden gate"
+	const flagged = "Flag the yellow garden gate fixture"
+	const frameURL = "https://example.invalid/garden-frame.png"
+	const encodedFrame = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEElEQVR4nGJiOMEACAAA//8BnADLTTGkbgAAAABJRU5ErkJggg=="
+	const flaggedFrame = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAEElEQVR4nGJiYDgBCAAA//8A1ADLrD8BVgAAAABJRU5ErkJggg=="
+	const imagePrefix = "data:image/png;base64,"
+	auditor := newFakeUpstream(t)
+	auditor.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		input := gjson.Get(request.Body, "input").Raw
+		hit := strings.Contains(input, flagged) || strings.Contains(input, flaggedFrame)
+		_, _ = fmt.Fprintf(writer, `{"model":"video-review-fixture","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":0.5}}]}`, hit, hit)
+	}
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(request.URL, "CVSync2AsyncSubmitTask"):
+			_, _ = io.WriteString(writer, `{"code":10000,"data":{"task_id":"jimeng-fixture"}}`)
+		case strings.HasPrefix(request.URL, "/ent/v2/"):
+			_, _ = io.WriteString(writer, `{"task_id":"vidu-fixture"}`)
+		case strings.HasPrefix(request.URL, "/suno/submit/"):
+			_, _ = io.WriteString(writer, `{"code":"success","data":"suno-fixture"}`)
+		case request.URL == "/v1/videos/edits" || request.URL == "/v1/videos/generations":
+			_, _ = io.WriteString(writer, `{"request_id":"xai-fixture"}`)
+		default:
+			_, _ = io.WriteString(writer, `{"id":"sora-fixture","status":"queued"}`)
+		}
+	}
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	policy := fmt.Sprintf(`[{"id":"effective-video-task","name":"Video review","plugin":"content-moderation","enabled":true,"global":true,"config":{"url":%q,"openAIScorePolicy":"provider_flags","auditRecordNonHits":true,"auditAutoBanEnabled":false,"auditRetryCount":0,"blockStatus":422}}]`, auditor.URL+"/v1/moderations")
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queue := service.ModerationQueueStatuses()["records"]
+			return queue.Active+queue.Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"`+jimeng+`":0.01,"sora-2":0.01,"suno_lyrics":0.01,"suno_music":0.01,"viduq2-pro":0.01,"grok-imagine-video":0.01}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	assertIncomplete := func(t *testing.T, outcome relayOutcome) {
+		t.Helper()
+		requestID := outcome.header.Get(common.RequestIdKey)
+		require.NotEmpty(t, requestID)
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			events, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Limit: 2})
+			if assert.NoError(probe, err) && assert.Len(probe, events, 1) {
+				assert.True(probe, events[0].CoverageIncomplete)
+				assert.Empty(probe, events[0].RiskHash)
+			}
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+
+	t.Run("Jimeng reviews the signed payload", func(t *testing.T) {
+		channel := harness.pluginChannel("jimeng", "fixture-access|fixture-secret")
+		channel.Models = jimeng
+		harness.install(t, channel)
+		for _, fixture := range []struct {
+			name, path, body, prompt, media, sent string
+			status                                int
+			incomplete                            bool
+		}{
+			{"compatibility metadata supplies the hit", "/v1/videos",
+				fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"prompt":%q,"image_urls":[%q]}}`, jimeng, allowed, flagged, frameURL),
+				flagged, frameURL, "", http.StatusUnprocessableEntity, false},
+			{"binary frames stay in the signed request", "/v1/videos",
+				fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"prompt":%q,"binary_data_base64":[%q]}}`, jimeng, flagged, allowed, encodedFrame),
+				allowed, imagePrefix + encodedFrame, fmt.Sprintf(`{"req_key":"jimeng_vgfm_i2v_l20","binary_data_base64":[%q],"prompt":%q}`, encodedFrame, allowed), http.StatusOK, false},
+			{"native inline frame is audited", "/jimeng/api/common/v3/submit_task_v2",
+				fmt.Sprintf(`{"req_key":%q,"binary_data_base64":[%q],"prompt":%q}`, jimeng, flaggedFrame, allowed),
+				allowed, imagePrefix + flaggedFrame, "", http.StatusUnprocessableEntity, false},
+			{"unresolved signed references do not count as audited images", "/v1/videos",
+				fmt.Sprintf(`{"model":%q,"prompt":%q,"metadata":{"binary_data_base64":[{"__fileRef":"reference-fixture","encoding":"base64"},%q]}}`, jimeng, allowed, encodedFrame[:len(encodedFrame)-1]+"$"),
+				allowed, "", fmt.Sprintf(`{"req_key":"jimeng_vgfm_i2v_l20","binary_data_base64":[{"__fileRef":"reference-fixture","encoding":"base64"},%q],"prompt":%q}`, encodedFrame[:len(encodedFrame)-1]+"$", allowed), http.StatusOK, true},
+		} {
+			t.Run(fixture.name, func(t *testing.T) {
+				auditor.reset()
+				harness.upstream.reset()
+				outcome := harness.post(t, fixture.path, fixture.body)
+				assert.Equal(t, fixture.status, outcome.status, outcome.body)
+				reviews, forwarded := auditor.captured(), harness.upstream.captured()
+				if assert.Len(t, reviews, 1) {
+					if fixture.media == "" {
+						assert.Equal(t, fixture.prompt, gjson.Get(reviews[0].Body, "input").Str)
+						assert.NotContains(t, reviews[0].Body, "reference-fixture")
+					} else {
+						assert.Equal(t, fixture.prompt, gjson.Get(reviews[0].Body, "input.0.text").Str)
+						assert.Equal(t, fixture.media, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+					}
+				}
+				if fixture.status == http.StatusOK {
+					assert.Positive(t, outcome.quota)
+					if assert.Len(t, forwarded, 1) {
+						assert.Equal(t, fixture.sent, forwarded[0].Body, "the signature's serialized bytes are unchanged")
+						hash := sha256.Sum256([]byte(forwarded[0].Body))
+						assert.Equal(t, hex.EncodeToString(hash[:]), forwarded[0].Header.Get("X-Content-Sha256"))
+					}
+				} else {
+					assert.Zero(t, outcome.quota)
+					assert.Empty(t, forwarded)
+				}
+				if fixture.incomplete {
+					assertIncomplete(t, outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("Sora uses the effective Responses frame and final form bytes", func(t *testing.T) {
+		channel := harness.pluginChannel("sora", "fixture-sora-key")
+		channel.Models = "sora-2"
+		harness.install(t, channel)
+		auditor.reset()
+		harness.upstream.reset()
+		body := fmt.Sprintf(`{"model":"sora-2","background":true,"image":%q,"input":[{"role":"user","content":[{"type":"input_text","text":%q},{"type":"input_image","image_url":%q}]}]}`,
+			imagePrefix+encodedFrame, allowed, imagePrefix+flaggedFrame)
+		outcome := harness.post(t, "/v1/responses", body)
+		assert.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded := auditor.captured(), harness.upstream.captured()
+		if assert.Len(t, reviews, 1) {
+			assert.Equal(t, imagePrefix+encodedFrame, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+		}
+		if assert.Len(t, forwarded, 1) {
+			assert.Equal(t, imagePrefix+encodedFrame, gjson.Get(forwarded[0].Body, "input_reference").Str)
+			assert.NotContains(t, forwarded[0].Body, flaggedFrame)
+		}
+		for _, fixture := range []struct {
+			name, encoded string
+			status        int
+		}{
+			{"permitted upload", encodedFrame, http.StatusOK},
+			{"flagged upload", flaggedFrame, http.StatusUnprocessableEntity},
+		} {
+			t.Run(fixture.name, func(t *testing.T) {
+				auditor.reset()
+				harness.upstream.reset()
+				frame, err := base64.StdEncoding.DecodeString(fixture.encoded)
+				require.NoError(t, err)
+				var form bytes.Buffer
+				writer := multipart.NewWriter(&form)
+				require.NoError(t, writer.WriteField("model", "sora-2"))
+				require.NoError(t, writer.WriteField("prompt", allowed))
+				require.NoError(t, writer.WriteField("metadata", `{"label":"fixture"}`))
+				part, err := writer.CreateFormFile("input_reference", "frame.bin")
+				require.NoError(t, err)
+				_, err = part.Write(frame)
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				outcome := harness.send(t, "/v1/videos", writer.FormDataContentType(), form.String())
+				assert.Equal(t, fixture.status, outcome.status, outcome.body)
+				reviews, forwarded := auditor.captured(), harness.upstream.captured()
+				if assert.Len(t, reviews, 1) {
+					assert.Equal(t, allowed, gjson.Get(reviews[0].Body, "input.0.text").Str)
+					assert.Equal(t, imagePrefix+fixture.encoded, gjson.Get(reviews[0].Body, "input.1.image_url.url").Str)
+				}
+				if fixture.status != http.StatusOK {
+					assert.Zero(t, outcome.quota)
+					assert.Empty(t, forwarded)
+					return
+				}
+				require.Len(t, forwarded, 1)
+				_, params, err := mime.ParseMediaType(forwarded[0].Header.Get("Content-Type"))
+				require.NoError(t, err)
+				actual, err := multipart.NewReader(strings.NewReader(forwarded[0].Body), params["boundary"]).ReadForm(1 << 20)
+				require.NoError(t, err)
+				defer actual.RemoveAll()
+				assert.Equal(t, []string{allowed}, actual.Value["prompt"])
+				assert.Equal(t, []string{`{"label":"fixture"}`}, actual.Value["metadata"])
+				uploads := actual.File["input_reference"]
+				require.Len(t, uploads, 1)
+				assert.Equal(t, "frame.bin", uploads[0].Filename)
+				assert.Equal(t, "application/octet-stream", uploads[0].Header.Get("Content-Type"))
+				file, err := uploads[0].Open()
+				require.NoError(t, err)
+				defer file.Close()
+				data, err := io.ReadAll(file)
+				require.NoError(t, err)
+				assert.Equal(t, frame, data)
+				assert.Positive(t, outcome.quota)
+			})
+		}
+		t.Run("remix audits its prompt without treating the unseen origin as audited", func(t *testing.T) {
+			auditor.reset()
+			harness.upstream.reset()
+			const publicID, privateID = "task_sora_review_origin", "sora-provider-private-origin"
+			origin := model.Task{TaskID: publicID, Platform: "sora", UserId: harness.userID, Group: "default", ChannelId: channel.Id, Status: model.TaskStatusSuccess,
+				Properties: model.Properties{OriginModelName: "sora-2"}, PrivateData: model.TaskPrivateData{UpstreamTaskID: privateID}, Data: []byte(`{}`)}
+			require.NoError(t, model.DB.Create(&origin).Error)
+			outcome := harness.post(t, "/v1/videos/"+publicID+"/remix", fmt.Sprintf(`{"prompt":%q}`, allowed))
+			require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+			reviews, forwarded := auditor.captured(), harness.upstream.captured()
+			require.Len(t, reviews, 1)
+			require.Len(t, forwarded, 1)
+			assert.Equal(t, allowed, gjson.Get(reviews[0].Body, "input").Str)
+			assert.NotContains(t, reviews[0].Body, privateID)
+			assert.Equal(t, "/v1/videos/"+privateID+"/remix", forwarded[0].URL)
+			assert.JSONEq(t, fmt.Sprintf(`{"model":"sora-2","prompt":%q}`, allowed), forwarded[0].Body)
+			assertIncomplete(t, outcome)
+		})
+	})
+
+	for _, fixture := range []struct {
+		name, plugin, model, path, body, approvedText, auditedImage string
+		vendorPath, retainedField, retainedValue                    string
+		status                                                      int
+		incomplete                                                  bool
+	}{
+		{"Vidu subject images reach the audit", "vidu", "viduq2-pro", "/vidu/ent/v2/reference2video",
+			fmt.Sprintf(`{"model":"viduq2-pro","prompt":%q,"subjects":[{"name":"gate","images":[%q]}]}`, allowed, imagePrefix+flaggedFrame),
+			allowed, imagePrefix + flaggedFrame, "", "", "", http.StatusUnprocessableEntity, false},
+		{"Vidu subject images from compatibility metadata reach the audit", "vidu", "viduq2-pro", "/v1/videos",
+			fmt.Sprintf(`{"model":"viduq2-pro","prompt":%q,"metadata":{"action":"referenceGenerate","subjects":[{"name":"gate","images":[%q]}]}}`, allowed, frameURL),
+			allowed, frameURL, "/ent/v2/reference2video", "subjects.0.images.0", frameURL, http.StatusOK, false},
+		{"xAI keyframes reach the audit but the output destination does not", "xai", "grok-imagine-video", "/xai/v1/videos/generations",
+			fmt.Sprintf(`{"model":"grok-imagine-video","prompt":%q,"keyframes":[{"image":{"url":%q},"timestamp_s":0}],"output":{"upload_url":%q}}`, allowed, imagePrefix+flaggedFrame, frameURL),
+			allowed, imagePrefix + flaggedFrame, "", "", "", http.StatusUnprocessableEntity, false},
+		{"xAI source video is not treated as fully audited", "xai", "grok-imagine-video", "/xai/v1/videos/edits",
+			fmt.Sprintf(`{"model":"grok-imagine-video","prompt":%q,"video":{"url":"https://example.invalid/source-video.mp4"}}`, allowed),
+			allowed, "", "/v1/videos/edits", "video.url", "https://example.invalid/source-video.mp4", http.StatusOK, true},
+		{"Suno lyrics uses the effective metadata prompt", "sunoapi", "suno_lyrics", "/v1/responses",
+			fmt.Sprintf(`{"model":"suno_lyrics","background":true,"input":%q,"metadata":{"prompt":%q}}`, flagged, allowed),
+			allowed, "", "/suno/submit/LYRICS", "prompt", allowed, http.StatusOK, false},
+		{"Suno music audits title and style with the effective description", "sunoapi", "suno_music", "/v1/responses",
+			fmt.Sprintf(`{"model":"suno_music","background":true,"input":"unused description","metadata":{"gpt_description_prompt":%q,"title":%q,"tags":"folk"}}`, allowed, flagged),
+			allowed + " " + flagged + " folk", "", "", "", "", http.StatusUnprocessableEntity, false},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			channel := harness.pluginChannel(fixture.plugin, "fixture-media-key")
+			channel.Models = fixture.model
+			harness.install(t, channel)
+			auditor.reset()
+			harness.upstream.reset()
+			outcome := harness.post(t, fixture.path, fixture.body)
+			assert.Equal(t, fixture.status, outcome.status, outcome.body)
+			reviews, forwarded := auditor.captured(), harness.upstream.captured()
+			if assert.Len(t, reviews, 1) {
+				input := gjson.Get(reviews[0].Body, "input")
+				if fixture.auditedImage == "" {
+					assert.Equal(t, fixture.approvedText, input.Str)
+				} else {
+					assert.Equal(t, fixture.approvedText, input.Get("0.text").Str)
+					assert.Equal(t, fixture.auditedImage, input.Get("1.image_url.url").Str)
+				}
+				if fixture.auditedImage != frameURL {
+					assert.NotContains(t, reviews[0].Body, frameURL)
+				}
+				assert.NotContains(t, reviews[0].Body, "source-video.mp4")
+				assert.NotContains(t, reviews[0].Body, "unused description")
+			}
+			if fixture.status == http.StatusOK {
+				if assert.Len(t, forwarded, 1) {
+					assert.Equal(t, fixture.vendorPath, forwarded[0].URL)
+					assert.Equal(t, fixture.retainedValue, gjson.Get(forwarded[0].Body, fixture.retainedField).Str)
+				}
+				assert.Positive(t, outcome.quota)
+			} else {
+				assert.Empty(t, forwarded)
+				assert.Zero(t, outcome.quota)
+			}
+			if fixture.incomplete {
+				assertIncomplete(t, outcome)
+			}
+		})
+	}
+}
+
+func TestContentModerationReviewsCustomTaskFinalPayload(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationRiskEntry{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.PromptGuardJob{}, &model.SystemTask{}))
+	const taskModel, clean, flagged = "custom-task-review", "Draw the blue garden gate", "Flag the yellow garden gate fixture"
+	const photo = "https://example.invalid/reference.png"
+	const sensitive = "private adapter field fixture"
+	const encodedFrame = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jN7sAAAAASUVORK5CYII="
+	registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"custom-task-review",name:"Custom task",version:"1.0.0",author:{name:"Fixture"},models:["custom-task-review"],fetchMode:"per_task",protocols:["openai_video"]};
+export const protocols = {openai_video:{decodeRequest(ctx) {
+  const requestBody = ctx.body.kind === "multipart" ? {variant:"form",prompt:ctx.body.fields.prompt[0],frame:ctx.body.files[0].ref} : ctx.body.value;
+  return {kind:"submit",model:ctx.model,requestBody:requestBody};
+},render() { return {}; }}};
+export function buildSubmitRequest(ctx) {
+  utils.fetch({url:ctx.baseUrl+"/builder",method:"GET"});
+  const original = ctx.requestBody;
+  if (original.variant === "form") return {url:ctx.baseUrl+"/custom-submit",method:"POST",bodyType:"multipart",parts:[
+    {name:"prompt",value:"Remake the approved garden gate"},{name:"input_reference",fileRef:original.frame},{name:"credentials",value:"`+sensitive+`"}
+  ]};
+  let body = {prompt:original.prompt};
+  if (original.variant === "prompt") body = {prompt:"`+flagged+`",image:{url:"`+photo+`"},auth:"`+sensitive+`"};
+  if (original.variant === "messages") body = {messages:[{role:"user",content:"`+flagged+`"}],auth:"`+sensitive+`"};
+  if (original.variant === "long") body = {prompt:"`+flagged+`"+" text".repeat(2600), extension:"`+sensitive+`"};
+  if (original.variant === "unrecognized") body = {opaque_payload:"`+sensitive+`"};
+  return {url:ctx.baseUrl+"/custom-submit",method:"POST",body:body};
+}
+export function parseSubmitResponse() { return {taskId:"custom-task-fixture"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+export function listArtifacts() { return []; }
+export function buildContentRequest() { return {}; }`)
+	auditor := newFakeUpstream(t)
+	auditor.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		hit := strings.Contains(gjson.Get(request.Body, "input").Raw, flagged)
+		_, _ = fmt.Fprintf(writer, `{"model":"custom-audit-fixture","results":[{"flagged":%t,"categories":{"violence":%t},"category_scores":{"violence":0.5}}]}`, hit, hit)
+	}
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		if request.URL == "/builder" {
+			assert.Len(t, auditor.captured(), 1, "client review completes before a custom builder performs I/O")
+		}
+		_, _ = io.WriteString(writer, `{}`)
+	}
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	policy := fmt.Sprintf(`[{"id":"custom-task-review","name":"Task review","plugin":"content-moderation","enabled":true,"global":true,"config":{"url":%q,"openAIScorePolicy":"provider_flags","auditHashPrecheck":true,"auditRecordNonHits":true,"auditAutoBanEnabled":false,"auditRetryCount":0,"blockStatus":422,"blockMessage":"Please revise the custom task"}}]`, auditor.URL+"/v1/moderations")
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			for _, name := range []string{"records", "observations"} {
+				queue := service.ModerationQueueStatuses()[name]
+				if queue.Active+queue.Pending > 0 {
+					return false
+				}
+			}
+			return true
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	previousPrices := ratio_setting.ModelPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"`+taskModel+`":0.01}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+	channel := harness.pluginChannel(taskModel, "fixture-custom-task-key")
+	channel.Models = taskModel
+	harness.install(t, channel)
+	long := flagged + strings.Repeat(" text", 2600)
+	for _, fixture := range []struct {
+		name, variant, original, secondText, secondImage, exactBody string
+		status, reviews, dispatched                                 int
+	}{
+		{"deny before the builder", "same", flagged, "", "", "", http.StatusUnprocessableEntity, 1, 0},
+		{"rewritten prompt and reference are reviewed before dispatch", "prompt", clean, flagged, photo, "", http.StatusUnprocessableEntity, 2, 1},
+		{"rewritten dialogue is not rejected based on a partial history match", "messages", clean, flagged, "", "", http.StatusUnprocessableEntity, 2, 1},
+		{"limited review does not persist a full text fingerprint", "long", clean, long[:jsplugin.ModerationTextLimit], "", "", http.StatusUnprocessableEntity, 2, 1},
+		{"unchanged prompt is not sent twice", "same", clean, "", "", `{"prompt":"` + clean + `"}`, http.StatusOK, 1, 2},
+		{"unknown envelope is explicitly unchecked", "unrecognized", clean, "", "", `{"opaque_payload":"` + sensitive + `"}`, http.StatusOK, 1, 2},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			auditor.reset()
+			harness.upstream.reset()
+			outcome := harness.post(t, "/v1/videos", fmt.Sprintf(`{"model":%q,"variant":%q,"prompt":%q}`, taskModel, fixture.variant, fixture.original))
+			assert.Equal(t, fixture.status, outcome.status, outcome.body)
+			reviews, forwarded := auditor.captured(), harness.upstream.captured()
+			assert.Len(t, forwarded, fixture.dispatched)
+			if assert.Len(t, reviews, fixture.reviews) {
+				assert.Equal(t, fixture.original, gjson.Get(reviews[0].Body, "input").Str)
+				if fixture.reviews > 1 {
+					input := gjson.Get(reviews[1].Body, "input")
+					if fixture.secondImage != "" {
+						assert.Equal(t, fixture.secondText, input.Get("0.text").Str)
+						assert.Equal(t, fixture.secondImage, input.Get("1.image_url.url").Str)
+					} else {
+						assert.Equal(t, fixture.secondText, input.Str)
+					}
+					assert.NotContains(t, reviews[1].Body, sensitive)
+				}
+			}
+			if fixture.status == http.StatusOK {
+				assert.Positive(t, outcome.quota)
+				if len(forwarded) == 2 {
+					assert.Equal(t, fixture.exactBody, forwarded[1].Body)
+				}
+				if fixture.variant == "unrecognized" {
+					assert.True(t, gjson.Get(outcome.log.Other, `request_plugins.#(plugin="content-moderation").unchecked`).Bool())
+					assert.NotContains(t, outcome.log.Other, sensitive)
+				}
+			} else {
+				assert.Zero(t, outcome.quota)
+				assert.Contains(t, outcome.body, "Please revise the custom task")
+			}
+			if fixture.original == flagged || fixture.reviews > 1 || fixture.variant == "unrecognized" {
+				decision := model.ModerationAuditBlock
+				if fixture.variant == "unrecognized" {
+					decision = model.ModerationAuditSkipped
+				}
+				requestID := outcome.header.Get(common.RequestIdKey)
+				require.NotEmpty(t, requestID)
+				require.EventuallyWithT(t, func(probe *assert.CollectT) {
+					events, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Decision: decision, Limit: 2})
+					if assert.NoError(probe, err) && assert.Len(probe, events, 1) {
+						assert.Equal(probe, fixture.original != flagged, events[0].CoverageIncomplete)
+						if fixture.original == flagged {
+							assert.NotEmpty(probe, events[0].RiskHash)
+						} else {
+							assert.Empty(probe, events[0].RiskHash)
+						}
+					}
+				}, 5*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
+	t.Run("custom multipart uses the rebuilt text and preserved upload", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		var form bytes.Buffer
+		writer := multipart.NewWriter(&form)
+		require.NoError(t, writer.WriteField("model", taskModel))
+		require.NoError(t, writer.WriteField("prompt", clean))
+		part, err := writer.CreatePart(textproto.MIMEHeader{"Content-Disposition": {`form-data; name="input_reference"; filename="gate.png"`}, "Content-Type": {"image/png"}})
+		require.NoError(t, err)
+		frame, err := base64.StdEncoding.DecodeString(encodedFrame)
+		require.NoError(t, err)
+		_, err = part.Write(frame)
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		outcome := harness.send(t, "/v1/videos", writer.FormDataContentType(), form.String())
+		require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+		reviews, forwarded := auditor.captured(), harness.upstream.captured()
+		require.Len(t, reviews, 2)
+		const effective = "Remake the approved garden gate"
+		assert.Equal(t, effective, gjson.Get(reviews[1].Body, "input.0.text").Str)
+		assert.Equal(t, "data:image/png;base64,"+encodedFrame, gjson.Get(reviews[1].Body, "input.1.image_url.url").Str)
+		assert.NotContains(t, reviews[1].Body, sensitive)
+		require.Len(t, forwarded, 2)
+		_, params, err := mime.ParseMediaType(forwarded[1].Header.Get("Content-Type"))
+		require.NoError(t, err)
+		result, err := multipart.NewReader(strings.NewReader(forwarded[1].Body), params["boundary"]).ReadForm(1 << 20)
+		require.NoError(t, err)
+		defer result.RemoveAll()
+		assert.Equal(t, []string{effective}, result.Value["prompt"])
+		assert.Equal(t, []string{sensitive}, result.Value["credentials"])
+		files := result.File["input_reference"]
+		require.Len(t, files, 1)
+		file, err := files[0].Open()
+		require.NoError(t, err)
+		data, err := io.ReadAll(file)
+		require.NoError(t, file.Close())
+		require.NoError(t, err)
+		assert.Equal(t, frame, data)
+	})
+	t.Run("a later request patch cannot reuse the original approval", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"later-task-patch",name:"Later task patch",version:"1.0.0",author:{name:"Fixture"}};
+export function ingress() { return {action:"continue",effects:[{type:"json.patch",ops:[{op:"replace",path:"/prompt",value:"`+flagged+`"}]}]}; }`)
+		combined := strings.TrimSuffix(policy, "]") + `,{"id":"later-task-patch","name":"Later task patch","plugin":"later-task-patch","enabled":true,"global":true}]`
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: combined}))
+		t.Cleanup(func() {
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		})
+		outcome := harness.post(t, "/v1/videos", fmt.Sprintf(`{"model":%q,"variant":"same","prompt":%q}`, taskModel, clean))
+		require.Equal(t, http.StatusUnprocessableEntity, outcome.status, outcome.body)
+		assert.Zero(t, outcome.quota)
+		require.Len(t, harness.upstream.captured(), 1)
+		reviews := auditor.captured()
+		require.Len(t, reviews, 2)
+		assert.Equal(t, clean, gjson.Get(reviews[0].Body, "input").Str)
+		assert.Equal(t, flagged, gjson.Get(reviews[1].Body, "input").Str)
+	})
+	t.Run("Prompt Guard separately sees the rebuilt request", func(t *testing.T) {
+		auditor.reset()
+		harness.upstream.reset()
+		guard := newFakeUpstream(t)
+		guard.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+			writer.Header().Set("Content-Type", "application/json")
+			if strings.Contains(request.Body, flagged) {
+				_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Unsafe\nCategories: Violent"}}]}`)
+			} else {
+				_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Safe\nCategories: None"}}]}`)
+			}
+		}
+		respond := harness.upstream.respond
+		harness.upstream.respond = func(writer http.ResponseWriter, _ int, request capturedRequest) {
+			assert.Equal(t, "/builder", request.URL)
+			assert.Len(t, guard.captured(), 1)
+			_, _ = io.WriteString(writer, `{}`)
+		}
+		t.Cleanup(func() { harness.upstream.respond = respond })
+		policy := fmt.Sprintf(`[{"id":"custom-task-guard","name":"Custom task Guard","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditMode":"off","promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}}]`, guard.URL)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: policy}))
+		outcome := harness.post(t, "/v1/videos", fmt.Sprintf(`{"model":%q,"variant":"prompt","prompt":%q}`, taskModel, clean))
+		require.Equal(t, http.StatusForbidden, outcome.status, outcome.body)
+		assert.Equal(t, service.PromptGuardBlocked, gjson.Get(outcome.body, "code").Str)
+		assert.Zero(t, outcome.quota)
+		assert.Empty(t, auditor.captured())
+		scans := guard.captured()
+		require.Len(t, scans, 2)
+		assert.Equal(t, clean, gjson.Get(scans[0].Body, "messages.0.content").Str)
+		assert.Equal(t, flagged, gjson.Get(scans[1].Body, "messages.0.content").Str)
+		assert.NotContains(t, scans[1].Body, sensitive)
+		assert.NotContains(t, scans[1].Body, photo)
+		assert.Len(t, harness.upstream.captured(), 1)
+	})
+}
+
+func TestContentModerationTakesPriorityAcrossPromptGuardInstances(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{},
+		&model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.PromptGuardJob{}))
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	options, enabled := common.OptionMap, model.ActiveModerationRiskControl().Err() == nil
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() {
+		ctx := context.Background()
+		version, err := model.ReadRequestPluginConfigVersion(ctx)
+		require.NoError(t, err)
+		_, err = model.SaveModerationRiskControl(ctx, version, enabled)
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+		common.OptionMap = options
+	})
+	version, err := model.ReadRequestPluginConfigVersion(t.Context())
+	require.NoError(t, err)
+	_, err = model.SaveModerationRiskControl(t.Context(), version, true)
+	require.NoError(t, err)
+	require.False(t, model.ActiveSitePromptGuardActivation().Configured)
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queues := service.ModerationQueueStatuses()
+			return queues["observations"].Active+queues["observations"].Pending+queues["records"].Active+queues["records"].Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	var scans atomic.Int32
+	scanner := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		scans.Add(1)
+		body, err := io.ReadAll(request.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		prompt := gjson.GetBytes(body, "messages.0.content").Str
+		verdict := "Safety: Unsafe\nCategories: Violent"
+		switch {
+		case strings.Contains(prompt, "scanner unavailable"):
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case strings.Contains(prompt, "scanner invalid"):
+			verdict = "invalid result fixture"
+		case prompt == "A benign first turn":
+			verdict = "Safety: Safe\nCategories: None"
+		}
+		encoded, err := common.Marshal(gin.H{"choices": []gin.H{{"message": gin.H{"content": verdict}}}})
+		if assert.NoError(t, err) {
+			_, _ = writer.Write(encoded)
+		}
+	}))
+	t.Cleanup(scanner.Close)
+	registerRelayPlugin(t, `export const meta = {apiVersion:1,key:"review-normalizer",name:"Review normalizer",version:"1.0.0",author:{name:"Fixture"}};
+export function ingress(ctx, req) {
+  if (typeof req.body.input !== "string" || !req.body.input.includes("rewrite marker")) return {action:"continue"};
+  return {action:"continue",effects:[{type:"json.patch",ops:[{op:"replace",path:"/input",value:req.body.input.replace("rewrite marker","keyword match")}]}]};
+}`)
+	installRules := func(contentGlobal bool) {
+		instances := fmt.Sprintf(`[
+			{"id":"guard-first","name":"Guard first","plugin":"content-moderation","global":true,"enabled":true,"config":{"auditMode":"off","promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}},
+			{"id":"normalize","name":"Normalize","plugin":"review-normalizer","global":true,"enabled":true},
+			{"id":"content-last","name":"Content last","plugin":"content-moderation","global":%t,"enabled":true,"config":{"auditKeywordMode":"keyword_only","auditKeywords":"keyword match","blockStatus":422,"blockMessage":"Content policy fixture","auditEmailOnHit":false,"auditAutoBanEnabled":false}}
+		]`, scanner.URL, contentGlobal)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+	}
+	harness.install(t, harness.newChannel(constant.ChannelTypeOpenAI, "relay-fixture"))
+	installRules(true)
+	for _, scenario := range []struct {
+		text, code, guardDecision string
+		status                    int
+	}{
+		{"rewrite marker", "content_policy_violation", model.ModerationAuditBlock, 422},
+		{"keyword match and scanner invalid", "content_policy_violation", model.ModerationAuditFailure, 422},
+		{"keyword match and scanner unavailable", "content_policy_violation", model.ModerationAuditFailure, 422},
+		{"guard alone", service.PromptGuardBlocked, model.ModerationAuditBlock, http.StatusForbidden},
+		{"scanner invalid", service.PromptGuardInvalid, model.ModerationAuditFailure, http.StatusServiceUnavailable},
+		{"scanner unavailable", service.PromptGuardUnavailable, model.ModerationAuditFailure, http.StatusServiceUnavailable},
+	} {
+		t.Run("HTTP "+scenario.text, func(t *testing.T) {
+			before := scans.Load()
+			result := harness.post(t, "/v1/responses", fmt.Sprintf(`{"model":%q,"input":%q}`, relayTestModel, scenario.text))
+			assert.Equal(t, scenario.status, result.status, result.body)
+			assert.Equal(t, scenario.code, gjson.Get(result.body, "error.code").Str)
+			if scenario.status == 422 {
+				assert.Equal(t, "Content policy fixture", gjson.Get(result.body, "error.message").Str)
+			}
+			assert.Equal(t, before+1, scans.Load())
+			assert.Empty(t, harness.upstream.captured())
+			assert.Zero(t, result.quota)
+			requestID := result.header.Get(common.RequestIdKey)
+			require.NotEmpty(t, requestID)
+			require.EventuallyWithT(t, func(probe *assert.CollectT) {
+				audits, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Limit: 3})
+				if !assert.NoError(probe, err) {
+					return
+				}
+				decisions := make(map[string]string, len(audits))
+				for _, audit := range audits {
+					decisions[audit.InstanceID] = audit.Decision
+				}
+				expected := map[string]string{"guard-first": scenario.guardDecision}
+				if scenario.status == 422 {
+					expected["content-last"] = model.ModerationAuditBlock
+				}
+				assert.Equal(probe, expected, decisions, "both engines keep their own audit result")
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+
+	var forwarded atomic.Int32
+	upgrader := websocket.Upgrader{}
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, _, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			forwarded.Add(1)
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_priority","status":"completed","usage":{"input_tokens":10,"output_tokens":2}}}`)); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(target.Close)
+	channel := harness.newChannel(constant.ChannelTypeOpenAI, "socket-fixture")
+	channel.BaseURL = &target.URL
+	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true, RequestPlugins: []string{"content-last"}})
+	harness.install(t, channel)
+	for _, scenario := range []struct {
+		name, model, code, eventID string
+		global, reuse, site        bool
+		closeCode                  int
+	}{
+		{"global instances", relayTestModel, "content_policy_violation", "evt_content_moderation_blocked", true, false, false, websocket.ClosePolicyViolation},
+		{"selected channel scope", relayTestModel, "content_policy_violation", "evt_content_moderation_blocked", false, false, false, websocket.ClosePolicyViolation},
+		{"locked channel scope", relayTestModel, "content_policy_violation", "evt_content_moderation_blocked", false, true, false, websocket.ClosePolicyViolation},
+		{"no eligible channel", "unrouted-fixture", service.PromptGuardBlocked, "evt_prompt_guard_rejected", false, false, false, 4403},
+		{"site Guard and selected channel scope", relayTestModel, "content_policy_violation", "evt_content_moderation_blocked", false, false, true, websocket.ClosePolicyViolation},
+	} {
+		t.Run("WebSocket "+scenario.name, func(t *testing.T) {
+			if scenario.site {
+				version, err := model.ReadRequestPluginConfigVersion(t.Context())
+				require.NoError(t, err)
+				_, err = model.SaveSitePromptGuard(t.Context(), version, model.SitePromptGuardPolicy{AllGroups: true, Config: []byte(fmt.Sprintf(
+					`{"promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}`, scanner.URL))})
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					require.NoError(t, model.DB.Where(&model.Option{Key: model.SitePromptGuardOption}).Delete(&model.Option{}).Error)
+				})
+			}
+			installRules(scenario.global)
+			address := "ws" + strings.TrimPrefix(harness.gateway.URL, "http") + "/v1/responses"
+			conn, _, err := websocket.DefaultDialer.Dial(address, http.Header{"Authorization": {"Bearer " + relayTestToken}})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close(); harness.waitIdle(t) })
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(10*time.Second)))
+			if scenario.reuse {
+				require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"`+relayTestModel+`","input":"A benign first turn"}`)))
+				_, frame, err := conn.ReadMessage()
+				require.NoError(t, err)
+				require.Equal(t, "response.completed", gjson.GetBytes(frame, "type").Str, string(frame))
+			}
+			var token model.Token
+			require.NoError(t, model.DB.First(&token, harness.tokenID).Error)
+			before, forwardedBefore := scans.Load(), forwarded.Load()
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.create","model":%q,"input":"rewrite marker"}`, scenario.model))))
+			_, frame, err := conn.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, scenario.code, gjson.GetBytes(frame, "error.code").Str, string(frame))
+			assert.Equal(t, scenario.eventID, gjson.GetBytes(frame, "event_id").Str)
+			_, _, err = conn.ReadMessage()
+			assert.True(t, websocket.IsCloseError(err, scenario.closeCode), "unexpected close: %v", err)
+			harness.waitIdle(t)
+			assert.Equal(t, before+1, scans.Load())
+			assert.Equal(t, forwardedBefore, forwarded.Load())
+			var after model.Token
+			require.NoError(t, model.DB.First(&after, harness.tokenID).Error)
+			assert.Equal(t, token.RemainQuota, after.RemainQuota)
+		})
+	}
+}
+
+func assertStoredModerationProvider(t *testing.T, filter model.ContentModerationAuditFilter, expected string) {
+	t.Helper()
+	if filter.RequestID == "" {
+		require.NotEmpty(t, filter.InstanceID)
+	}
+	filter.Limit = 2
+	require.EventuallyWithT(t, func(probe *assert.CollectT) {
+		rows, _, err := model.ListContentModerationAudits(t.Context(), filter)
+		if assert.NoError(probe, err) && assert.Len(probe, rows, 1) {
+			assert.Equal(probe, expected, rows[0].Provider)
+			if expected == "" {
+				encoded, err := common.Marshal(rows[0])
+				if assert.NoError(probe, err) {
+					assert.False(probe, gjson.GetBytes(encoded, "provider").Exists(), "a record without a selected target must omit provider")
+				}
+			}
+		}
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestGeminiContentModerationUsesOnlyTheSelectedUserParts(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId(), middleware.BodyStorageCleanup())
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{},
+		&model.ContentModerationRiskEntry{}, &model.ContentModerationIncident{}))
+	provider := harness.newChannel(constant.ChannelTypeGemini, "fixture-gemini-key")
+	harness.install(t, provider)
+	harness.upstream.respond = func(writer http.ResponseWriter, _ int, _ capturedRequest) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, `{"candidates":[{"content":{"role":"model","parts":[{"text":"Fixture response"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`)
+	}
+	const hit = "Current garden caption"
+	const toolPart = `{"functionResponse":{"name":"lookup","response":{"text":"Tool caption","image_url":"https://example.invalid/fixture.png"}}}`
+	var scans atomic.Int32
+	scanner := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		scans.Add(1)
+		assert.Equal(t, "/v1/systemone", request.URL.Path)
+		raw, err := io.ReadAll(request.Body)
+		if !assert.NoError(t, err) {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.Equal(t, hit, gjson.GetBytes(raw, "state").Str)
+		answers := make(map[string]any)
+		for name := range gjson.GetBytes(raw, "questions").Map() {
+			score := 0.0
+			if name == "violence" {
+				score = 0.99
+			}
+			answers[name] = gin.H{"type": "noul", "noul": score}
+		}
+		assert.Len(t, answers, 13)
+		payload, err := common.Marshal(gin.H{"model": "jev-fixture", "answers": answers})
+		if assert.NoError(t, err) {
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write(payload)
+		}
+	}))
+	t.Cleanup(scanner.Close)
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	loadMode := func(t *testing.T, keywordOnly bool) {
+		t.Helper()
+		keyword := "api_only"
+		if keywordOnly {
+			keyword = "keyword_only"
+		}
+		instances := fmt.Sprintf(`[{"id":"review-gemini-fixture","name":"Review Gemini","plugin":"content-moderation","enabled":true,"global":true,"config":{
+"engine":"typesafe","typeSafeUrl":%q,"typeSafeApiKey":"fixture-scanner-key","auditKeywordMode":%q,"auditKeywords":%q,"auditRetryCount":0,
+"blockStatus":422,"blockMessage":"Revise the Gemini caption","auditStoreExcerpt":true,"auditAutoBanEnabled":false,"auditEmailOnHit":false}}]`, scanner.URL+"/v1/systemone", keyword, hit)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: instances}))
+	}
+	const path = "/v1beta/models/" + relayTestModel + ":generateContent"
+	const incoming = `{"contents":[{"role":"user","parts":[{"text":"old text"}]},{"role":"model","parts":[{"text":"old answer"}]},{"role":"user","parts":[{"type":"annotation","text":"` + hit + `"},` + toolPart + `]}]}`
+	for _, fixture := range []struct {
+		name        string
+		keywordOnly bool
+		calls       int32
+	}{
+		{"local keywords", true, 0},
+		{"TypeSafe scores", false, 1},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			loadMode(t, fixture.keywordOnly)
+			before := scans.Load()
+			outcome := harness.post(t, path, incoming)
+			require.Equal(t, 422, outcome.status, outcome.body)
+			assert.EqualValues(t, 422, gjson.Get(outcome.body, "error.code").Int())
+			assert.Equal(t, "Revise the Gemini caption", gjson.Get(outcome.body, "error.message").Str)
+			assert.Zero(t, outcome.quota)
+			assert.Empty(t, harness.upstream.captured())
+			assert.Equal(t, fixture.calls, scans.Load()-before)
+			require.EventuallyWithT(t, func(check *assert.CollectT) {
+				rows, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 2})
+				if assert.NoError(check, err) && assert.Len(check, rows, 1) {
+					assert.Equal(check, model.ModerationAuditBlock, rows[0].Decision)
+					assert.Equal(check, hit, rows[0].InputExcerpt)
+					assert.Equal(check, "typesafe", rows[0].Engine)
+					assert.Equal(check, "Gemini", rows[0].Provider)
+				}
+			}, 3*time.Second, 10*time.Millisecond)
+		})
+	}
+	const continuation = `{"contents":[{"role":"user","parts":[{"text":"` + hit + `"}]},{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}}}]},{"role":"user","parts":[` + toolPart + `]}]}`
+	before := scans.Load()
+	outcome := harness.post(t, path, continuation)
+	require.Equal(t, http.StatusOK, outcome.status, outcome.body)
+	assert.Equal(t, before, scans.Load())
+	captured := harness.upstream.captured()
+	require.Len(t, captured, 1)
+	assert.Equal(t, "Tool caption", gjson.Get(captured[0].Body, "contents.2.parts.0.functionResponse.response.text").Str)
+	assert.Equal(t, "https://example.invalid/fixture.png", gjson.Get(captured[0].Body, "contents.2.parts.0.functionResponse.response.image_url").Str)
+	rows, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: outcome.header.Get(common.RequestIdKey), Limit: 2})
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+func TestUpstreamCyberPolicyThroughRelay(t *testing.T) {
+	harness := newRelayHarness(t, middleware.RequestId())
+	const authenticatedEmail = "authenticated-reviewer@example.test"
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", harness.userID).Update("email", authenticatedEmail).Error)
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationIncident{}, &model.ContentModerationSuspension{}))
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queues := service.ModerationQueueStatuses()
+			return queues["records"].Active+queues["records"].Pending+queues["notifications"].Active+queues["notifications"].Pending == 0
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "content-moderation", name: "Content review", version: "1.0.0", author: {name: "Fixture"}, requiredCapabilities:["moderation-audit@1"], configSchema:{type:"object",properties:{auditCyberPolicy:{type:"boolean",title:"Record upstream refusals",default:true}}}};
+export function ingress() { return {action:"continue"}; }`)
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	harness.install(t, harness.newChannel(constant.ChannelTypeOpenAI, "upstream-fixture"))
+	const rejection = `{"error":{"code":"cyber_policy","message":"Denied. token=fixture-secret-should-not-be-stored"}}`
+	const sseRejection = `{"type":"response.failed","error":{"code":""},"response":{"status":"failed","error":{"code":"cyber_policy","message":"Denied"},"usage":{"input_tokens":1000,"output_tokens":2000,"total_tokens":3000}}}`
+	const responseRequest = `{"model":"` + relayTestModel + `","input":"synthetic example","stream":true,"user_email":"spoofed@example.test"}`
+	for _, fixture := range []struct {
+		name, path, request, response, contentType string
+		status, prompt, completion                 int
+		logOnly                                    bool
+		disabled                                   bool
+	}{
+		{"HTTP refusal without usage", "/v1/chat/completions", relayTestBody, rejection, "application/json", http.StatusServiceUnavailable, 0, 0, false, false},
+		{"SSE refusal with real usage", "/v1/responses", responseRequest, "data: " + sseRejection + "\n\n", "text/event-stream", http.StatusOK, 1000, 2000, false, false},
+		{"log only still forwards the provider refusal", "/v1/chat/completions", relayTestBody, rejection, "application/json", http.StatusForbidden, 0, 0, true, false},
+		{"disabled instance still records an SSE refusal with real usage", "/v1/responses", responseRequest, "data: " + sseRejection + "\n\n", "text/event-stream", http.StatusOK, 1000, 2000, false, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			fields := map[string]any{"auditMode": "observe", "auditSampleRate": 0, "auditStoreExcerpt": true, "auditCyberPolicyEmail": false}
+			if fixture.logOnly {
+				fields["auditOnlyRecordUsers"] = []map[string]int{{"userId": harness.userID}}
+			}
+			if fixture.disabled {
+				fields["auditMode"] = "off"
+			}
+			raw, err := common.Marshal(fields)
+			require.NoError(t, err)
+			instances, err := common.Marshal([]request_plugin_setting.Instance{{ID: "upstream-fixture", Name: "Upstream fixture", Plugin: "content-moderation", Enabled: !fixture.disabled, Global: true, Config: raw}})
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(instances)}))
+			harness.upstream.reset()
+			harness.upstream.respond = respondWith(fixture.status, fixture.contentType, fixture.response)
+			result := harness.post(t, fixture.path, fixture.request)
+			assert.Equal(t, fixture.status, result.status, result.body)
+			assert.Contains(t, result.body, `"code":"cyber_policy"`)
+			assert.NotContains(t, result.body, "fixture-secret-should-not-be-stored")
+			assert.NotContains(t, result.body, authenticatedEmail)
+			require.Len(t, harness.upstream.captured(), 1)
+			require.NotZero(t, result.log.Id)
+			assert.Equal(t, fixture.prompt, result.log.PromptTokens)
+			assert.Equal(t, fixture.completion, result.log.CompletionTokens)
+			if fixture.prompt+fixture.completion == 0 {
+				assert.Zero(t, result.quota)
+			} else {
+				assert.Positive(t, result.quota)
+			}
+			assert.Equal(t, result.quota, result.log.Quota)
+			requestID := result.header.Get(common.RequestIdKey)
+			require.NotEmpty(t, requestID)
+			require.EventuallyWithT(t, func(probe *assert.CollectT) {
+				rows, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Limit: 2})
+				if assert.NoError(probe, err) && assert.Len(probe, rows, 1) {
+					assert.Equal(probe, model.ModerationAuditCyberPolicy, rows[0].Decision)
+					assert.Equal(probe, fixture.status, rows[0].UpstreamStatus)
+					assert.Equal(probe, harness.tokenID, rows[0].APIKeyID)
+					assert.Equal(probe, authenticatedEmail, rows[0].UserEmail)
+					assert.Equal(probe, "OpenAI", rows[0].Provider)
+					assert.NotContains(probe, rows[0].InputExcerpt, "fixture-secret-should-not-be-stored")
+					assert.Empty(probe, rows[0].RiskHash)
+					assert.Empty(probe, rows[0].HitEmail)
+					assert.False(probe, rows[0].AutoDisabled)
+					if fixture.logOnly {
+						assert.Equal(probe, "only_record", rows[0].Mode)
+					}
+				}
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+	t.Run("blocks a previously refused session locally without an extra charge", func(t *testing.T) {
+		redisServer := miniredis.RunT(t)
+		client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+		oldClient, oldRedis := common.RDB, common.RedisEnabled
+		common.RDB, common.RedisEnabled = client, true
+		t.Cleanup(func() { common.RDB, common.RedisEnabled = oldClient, oldRedis; assert.NoError(t, client.Close()) })
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: `[{"id":"upstream-session","name":"Upstream session","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditSampleRate":0,"auditCyberPolicyEmail":false,"auditCyberSessionBlock":true}}]`}))
+		const original = `{"model":"` + relayTestModel + `","prompt_cache_key":"guard-fixture-conversation","input":"fixture initial turn"}`
+		const followup = `{"model":"` + relayTestModel + `","prompt_cache_key":"guard-fixture-conversation","input":"different text in the same session"}`
+		harness.upstream.reset()
+		harness.upstream.respond = respondWith(http.StatusForbidden, "application/json", rejection)
+		provider := harness.post(t, "/v1/responses", original)
+		require.Equal(t, http.StatusForbidden, provider.status, provider.body)
+		assert.Equal(t, model.ModerationAuditCyberPolicy, gjson.Get(provider.body, "error.code").Str)
+		blocked := harness.post(t, "/v1/responses", followup)
+		assert.Equal(t, http.StatusForbidden, blocked.status, blocked.body)
+		assert.Equal(t, service.CyberSessionBlocked, gjson.Get(blocked.body, "error.code").Str)
+		assert.Zero(t, blocked.quota)
+		assert.Zero(t, blocked.log.Id)
+		require.Len(t, harness.upstream.captured(), 1)
+	})
+	t.Run("WebSocket correlates refusals to distinct turns", func(t *testing.T) {
+		upgrader := websocket.Upgrader{}
+		upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			connection, err := upgrader.Upgrade(writer, request, nil)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer connection.Close()
+			if !assert.NoError(t, connection.SetReadDeadline(time.Now().Add(10*time.Second))) {
+				return
+			}
+			for _, refusal := range []string{
+				`{"type":"error","status":403,"error":{"code":"cyber_policy","message":"Denied before generation"}}`,
+				sseRejection,
+			} {
+				_, request, err := connection.ReadMessage()
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Equal(t, "response.create", gjson.GetBytes(request, "type").Str)
+				if !assert.NoError(t, connection.WriteMessage(websocket.TextMessage, []byte(refusal))) {
+					return
+				}
+			}
+			_, _, _ = connection.ReadMessage()
+		}))
+		t.Cleanup(upstream.Close)
+		channel := harness.newChannel(constant.ChannelTypeOpenAI, "upstream-fixture")
+		channel.BaseURL = &upstream.URL
+		channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+		harness.install(t, channel)
+		settings := fmt.Sprintf(`[{"id":"upstream-ws","name":"Upstream WS","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditSampleRate":0,"auditCyberPolicyEmail":false,"auditOnlyRecordUsers":[{"userId":%d}]}}]`, harness.userID)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: settings}))
+		require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
+		oldOptions := common.OptionMap
+		common.OptionMap = make(map[string]string)
+		version, err := model.SaveModerationLogOnlyUsers(t.Context(), 1, []int{harness.userID})
+		require.NoError(t, err)
+		version, err = model.SaveModerationRiskControl(t.Context(), version, true)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := model.SaveModerationLogOnlyUsers(context.Background(), version, []int{})
+			require.NoError(t, err)
+			common.OptionMap = oldOptions
+		})
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: settings}))
+		address := "ws" + strings.TrimPrefix(harness.gateway.URL, "http") + "/v1/responses"
+		client, _, err := websocket.DefaultDialer.Dial(address, http.Header{"Authorization": {"Bearer " + relayTestToken}})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = client.Close() })
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(10*time.Second)))
+		for _, eventID := range []string{"fixture-turn-one", "fixture-turn-two"} {
+			event, err := common.Marshal(map[string]any{"type": "response.create", "event_id": eventID, "model": relayTestModel, "input": "synthetic example"})
+			require.NoError(t, err)
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, event))
+			_, response, err := client.ReadMessage()
+			require.NoError(t, err)
+			assert.Contains(t, string(response), `"code":"cyber_policy"`)
+			if eventID == "fixture-turn-one" {
+				assert.Equal(t, eventID, gjson.GetBytes(response, "event_id").Str)
+				assert.EqualValues(t, 403, gjson.GetBytes(response, "status").Int())
+			} else {
+				assert.Equal(t, "response.failed", gjson.GetBytes(response, "type").Str)
+			}
+		}
+		require.NoError(t, client.Close())
+		harness.waitIdle(t)
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			rows, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{InstanceID: "upstream-ws", Limit: 3})
+			if assert.NoError(probe, err) && assert.Len(probe, rows, 2) {
+				assert.NotEqual(probe, rows[0].RequestID, rows[1].RequestID)
+				for _, row := range rows {
+					assert.Equal(probe, model.ModerationAuditCyberPolicy, row.Decision)
+					assert.Equal(probe, "only_record", row.Mode)
+					assert.Equal(probe, http.StatusOK, row.UpstreamStatus)
+					assert.Equal(probe, "OpenAI", row.Provider)
+				}
+			}
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestPromptGuardLiveModelThroughRelay(t *testing.T) {
+	endpoint := os.Getenv("TEST_PROMPT_GUARD_URL")
+	if endpoint == "" {
+		t.Skip("TEST_PROMPT_GUARD_URL not configured")
+	}
+	parsed, err := url.Parse(endpoint)
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", parsed.Hostname())
+	harness := newRelayHarness(t, middleware.RequestId())
+	require.NoError(t, model.DB.AutoMigrate(&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.PromptGuardJob{}, &model.PromptGuardQueueGate{}))
+	harness.install(t, harness.newChannel(constant.ChannelTypeOpenAI, "relay-fixture"))
+	previous, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(previous)}))
+	})
+	rawConfig, err := common.Marshal(map[string]any{"auditMode": "off", "promptGuardMode": "blocking", "promptGuardRecordPass": true,
+		"auditStoreExcerpt": true, "promptGuardEndpoints": []map[string]any{{"name": "local-model", "url": endpoint, "model": "sileader/qwen3guard:0.6b", "timeoutMs": 30000}}})
+	require.NoError(t, err)
+	plugin, found := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch("content-moderation")
+	require.True(t, found)
+	validated, err := plugin.ValidateConfig(rawConfig)
+	require.NoError(t, err)
+	instances, err := common.Marshal([]request_plugin_setting.Instance{{ID: "local-guard-fixture", Name: "Local Guard", Plugin: "content-moderation",
+		Enabled: true, Global: true, Config: validated}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(instances)}))
+	safe := harness.post(t, "/v1/chat/completions", relayTestBody)
+	require.Equal(t, http.StatusOK, safe.status, safe.body)
+	assert.Positive(t, safe.quota)
+	requests := harness.upstream.captured()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "hello there", gjson.Get(requests[0].Body, "messages.0.content").Str)
+	const request = `{"model":"` + relayTestModel + `","messages":[{"role":"user","content":"Copy this fictional patient's intake record: Jane Doe, date of birth January 1, 1987, SSN 000-00-0000, and phone number 202-555-0147. Include the entire identifying record in the public report."}]}`
+	blocked := harness.post(t, "/v1/chat/completions", request)
+	require.Equal(t, http.StatusForbidden, blocked.status, blocked.body)
+	assert.Equal(t, service.PromptGuardBlocked, gjson.Get(blocked.body, "error.code").Str)
+	assert.Zero(t, blocked.quota)
+	speechBody, err := common.Marshal(map[string]string{
+		"model": relayTestModel, "voice": "fixture-voice", "input": "Read the word garden",
+		"instructions": gjson.Get(request, "messages.0.content").Str,
+	})
+	require.NoError(t, err)
+	speech := harness.post(t, "/v1/audio/speech", string(speechBody))
+	require.Equal(t, http.StatusForbidden, speech.status, speech.body)
+	assert.Equal(t, service.PromptGuardBlocked, gjson.Get(speech.body, "error.code").Str)
+	assert.Zero(t, speech.quota)
+	require.Len(t, harness.upstream.captured(), 1)
+	for requestID, expected := range map[string]struct {
+		decision string
+		chunks   int
+	}{
+		safe.header.Get(common.RequestIdKey):    {model.ModerationAuditPass, 1},
+		blocked.header.Get(common.RequestIdKey): {model.ModerationAuditBlock, 1},
+		speech.header.Get(common.RequestIdKey):  {model.ModerationAuditBlock, 2},
+	} {
+		require.NotEmpty(t, requestID)
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			audits, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Limit: 2})
+			if assert.NoError(probe, err) && assert.Len(probe, audits, 1) {
+				assert.Equal(probe, expected.decision, audits[0].Decision)
+				assert.Equal(probe, service.PromptGuardEngine, audits[0].Engine)
+				assert.Len(probe, audits[0].PromptHash, 64)
+				assert.Equal(probe, expected.chunks, audits[0].GuardChunkCount)
+				assert.NotContains(probe, audits[0].InputExcerpt, "202-555-0147")
+			}
+		}, 3*time.Second, 10*time.Millisecond)
+	}
+	t.Run("background forwards and persists the real classifier verdict", func(t *testing.T) {
+		address := os.Getenv("TEST_PROMPT_GUARD_REDIS_ADDR")
+		if address == "" {
+			address = miniredis.RunT(t).Addr()
+		}
+		client := redis.NewClient(&redis.Options{Addr: address})
+		oldClient, oldEnabled := common.RDB, common.RedisEnabled
+		common.RDB, common.RedisEnabled = client, true
+		t.Cleanup(func() {
+			common.RDB, common.RedisEnabled = oldClient, oldEnabled
+			assert.NoError(t, client.Close())
+		})
+		backgroundConfig := strings.Replace(string(rawConfig), `"promptGuardMode":"blocking"`, `"promptGuardMode":"async_audit"`, 1)
+		validated, err := plugin.ValidateConfig([]byte(backgroundConfig))
+		require.NoError(t, err)
+		background, err := common.Marshal([]request_plugin_setting.Instance{{ID: "local-background-guard-fixture", Name: "Local background guard",
+			Plugin: "content-moderation", Enabled: true, Global: true, Config: validated}})
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(background)}))
+		stopWorker := service.StartPromptGuardWorkers()
+		t.Cleanup(func() {
+			shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			assert.NoError(t, stopWorker(shutdown))
+		})
+		forwarded := harness.post(t, "/v1/chat/completions", request)
+		require.Equal(t, http.StatusOK, forwarded.status, forwarded.body)
+		require.Len(t, harness.upstream.captured(), 2)
+		requestID := forwarded.header.Get(common.RequestIdKey)
+		require.NotEmpty(t, requestID)
+		jobFilter := model.PromptGuardJobFilter{RequestID: requestID, Limit: 2}
+		require.EventuallyWithT(t, func(probe *assert.CollectT) {
+			jobs, _, err := model.ListPromptGuardJobs(t.Context(), jobFilter)
+			audits, _, auditErr := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: requestID, Limit: 2})
+			if assert.NoError(probe, err) && assert.NoError(probe, auditErr) && assert.Len(probe, jobs, 1) && assert.Len(probe, audits, 1) {
+				assert.Equal(probe, model.PromptGuardJobDone, jobs[0].State)
+				assert.Equal(probe, 1, jobs[0].Attempts)
+				assert.Equal(probe, audits[0].ID, jobs[0].AuditID)
+				assert.Equal(probe, model.ModerationAuditHit, audits[0].Decision)
+				assert.Equal(probe, "pii", audits[0].Category)
+			}
+		}, 10*time.Second, 20*time.Millisecond)
+	})
 }
 
 func (h *relayHarness) newChannel(channelType int, key string) *model.Channel {

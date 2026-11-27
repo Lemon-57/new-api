@@ -299,6 +299,24 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a committed Responses stream ends with a failed response", func(t *testing.T) {
+		for _, format := range []types.RelayFormat{types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction} {
+			recorder := httptest.NewRecorder()
+			console, _ := gin.CreateTestContext(recorder)
+			console.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			console.Set(common.RequestIdKey, "fixture-id")
+			common.SetContextKey(console, constant.ContextKeyOriginalModel, "test-model")
+			helper.SetEventStreamHeaders(console)
+			require.NoError(t, helper.PingData(console))
+			writeRelayStreamError(console, format, types.NewLocalContentAuditError(types.ErrorCodeContentPolicyViolation, "Please revise", http.StatusForbidden))
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.Contains(t, recorder.Body.String(), "event: response.failed\n")
+			require.Contains(t, recorder.Body.String(), `"status":"failed"`)
+			require.Contains(t, recorder.Body.String(), `"id":"resp_fixtureid"`)
+			require.Contains(t, recorder.Body.String(), `"code":"content_policy_violation","message":"Please revise"`)
+			require.NotContains(t, recorder.Body.String(), "[DONE]")
+		}
+	})
 }
 
 func TestStreamKeepAliveCancellation(t *testing.T) {

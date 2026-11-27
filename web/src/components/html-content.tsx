@@ -23,11 +23,12 @@ import { cn } from '@/lib/utils'
 
 export type HtmlContentVariant = 'inline' | 'isolated'
 
-interface HtmlContentProps {
+type HtmlContentProps = {
   content: string
   className?: string
-  variant?: HtmlContentVariant
-}
+} & ({ variant?: HtmlContentVariant } | { variant: 'sandboxed'; title: string })
+
+const sandboxedContentPolicy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`
 
 const isolatedContentSandbox =
   'allow-forms allow-popups allow-popups-to-escape-sandbox allow-presentation'
@@ -120,8 +121,24 @@ function hardenIsolatedHtml(html: string): string {
 
 function sanitizeHtmlContent(
   content: string,
-  variant: HtmlContentVariant
+  variant: NonNullable<HtmlContentProps['variant']>
 ): string {
+  if (variant === 'sandboxed') {
+    return DOMPurify.sanitize(content, {
+      FORBID_TAGS: [
+        'base',
+        'embed',
+        'form',
+        'iframe',
+        'link',
+        'meta',
+        'object',
+        'script',
+        'style',
+      ],
+      FORBID_ATTR: ['href', 'xlink:href', 'ping', 'src', 'srcdoc', 'srcset'],
+    })
+  }
   if (variant === 'isolated') {
     const html = DOMPurify.sanitize(content, isolatedSanitizeOptions)
 
@@ -189,6 +206,18 @@ export function HtmlContent(props: HtmlContentProps) {
     () => sanitizeHtmlContent(props.content, variant),
     [props.content, variant]
   )
+
+  if (props.variant === 'sandboxed') {
+    return (
+      <iframe
+        className={cn('block w-full', props.className)}
+        title={props.title}
+        sandbox=''
+        referrerPolicy='no-referrer'
+        srcDoc={`<!doctype html><html><head>${sandboxedContentPolicy}<meta charset="utf-8"></head><body>${html}</body></html>`}
+      />
+    )
+  }
 
   if (variant === 'isolated') {
     return <IsolatedHtmlContent className={props.className} html={html} />

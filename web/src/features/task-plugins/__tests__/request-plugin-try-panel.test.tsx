@@ -201,6 +201,188 @@ test('running the sample sends the settings being edited and marks the replaced 
   ).toBeVisible()
 })
 
+test('testing audit keys probes each distinct key of the active engine without saving', async () => {
+  const moderation = {
+    ...replyPlugin,
+    key: 'content-moderation',
+    configSchema: {
+      type: 'object' as const,
+      properties: {
+        auditKeywordMode: { type: 'string' as const, title: 'Mode' },
+      },
+    },
+  }
+  const edited = {
+    ...instance,
+    plugin: moderation.key,
+    config: {
+      engine: 'typesafe',
+      typeSafeApiKey: 'fixture-current',
+      typeSafeApiKeys: [
+        { key: 'fixture-current' },
+        { key: 'fixture-secondary' },
+      ],
+      apiKey: 'fixture-other-engine',
+      auditMode: 'observe',
+    },
+  }
+  const { post, panel, user, rerender } = renderPanel(
+    result({}),
+    edited,
+    moderation
+  )
+  const allowed = result({
+    moderation_keys: [
+      { slot: 1, result: 'ok', status_code: 200, latency_ms: 12 },
+    ],
+    steps: [
+      {
+        instance: 'try',
+        name: 'Audit',
+        plugin: moderation.key,
+        stage: 'ingress',
+        action: 'continue',
+        effects: 0,
+        duration_ms: 3,
+      },
+    ],
+  })
+  post
+    .mockResolvedValueOnce({ data: { success: true, data: allowed } })
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: result({
+          moderation_keys: [
+            { slot: 1, result: 'http_error', status_code: 401, latency_ms: 8 },
+          ],
+          failed: {
+            instance: 'try',
+            error: 'moderation API returned HTTP 401',
+          },
+        }),
+      },
+    })
+  const testKeys = within(panel).getByRole('button', {
+    name: 'Test audit keys',
+  })
+  expect(testKeys).toBeEnabled()
+  await user.click(testKeys)
+  expect(
+    await within(panel).findByText('Key 1: Available (200) · 12 ms')
+  ).toBeVisible()
+  expect(
+    within(panel).getByText('Key 2: HTTP error (401) · 8 ms')
+  ).toBeVisible()
+  expect(panel).not.toHaveTextContent('fixture-')
+  expect(post.mock.calls.map(([path, body]) => [path, body])).toEqual(
+    ['fixture-current', 'fixture-secondary'].map((key) => [
+      '/api/request_plugin/dry_run',
+      expect.objectContaining({
+        instance: expect.objectContaining({
+          config: expect.objectContaining({
+            typeSafeApiKey: key,
+            typeSafeApiKeys: [],
+            apiKey: undefined,
+            auditErrorPolicy: 'reject',
+            typeSafeRetryCount: 0,
+          }),
+        }),
+      }),
+    ])
+  )
+  rerender({ ...edited, config: { engine: 'typesafe' } })
+  expect(testKeys).toBeDisabled()
+  expect(within(panel).queryByText(/Key 1: Available/)).not.toBeInTheDocument()
+})
+
+test('the moderation editor audits an uploaded draft sample without saving the settings', async () => {
+  const moderation: TaskPluginOption = {
+    ...replyPlugin,
+    key: 'content-moderation',
+    configSchema: {
+      type: 'object',
+      properties: { auditKeywordMode: { type: 'string', title: 'Mode' } },
+    },
+  }
+  const config = {
+    engine: 'openai',
+    baseUrl: 'https://audit.example.test',
+    model: 'draft-auditor',
+    openAITimeoutMs: 2000,
+    images: false,
+    openAIThresholds: [{ category: 'violence', threshold: 0.8 }],
+  }
+  const { panel, post, user } = renderPanel(
+    result({}),
+    { ...instance, id: 'moderation-fixture', plugin: moderation.key, config },
+    moderation
+  )
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: { runtime_only: true, node: 'local', active_config_version: 7 },
+    },
+  })
+  post.mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        node: 'local',
+        config_version: 7,
+        engine: 'openai',
+        status: 'ok',
+        image_count: 1,
+        skipped_images: 0,
+        input_truncated: false,
+        audit_result: {
+          flagged: false,
+          actual_engine_model: 'actual-auditor',
+          highest_score: 0.7,
+          composite_score: 0.7,
+          category_scores: { violence: 0.7 },
+          thresholds: { violence: 0.8 },
+          matched_categories: [],
+        },
+      },
+    },
+  })
+  const put = vi.spyOn(api, 'put')
+  await user.click(
+    within(panel).getByRole('button', { name: 'Test draft audit settings' })
+  )
+  const dialog = screen.getByRole('dialog', {
+    name: 'Test draft audit settings',
+  })
+  const run = within(dialog).getByRole('button', { name: 'Run' })
+  expect(run).toBeDisabled()
+  await user.upload(
+    within(dialog).getByLabelText('Image'),
+    new File(['fixture'], 'fixture.png', { type: 'image/png' })
+  )
+  await user.type(
+    within(dialog).getByLabelText('Temporary audit key (optional)'),
+    'temporary-fixture-key'
+  )
+  await user.click(run)
+  expect(await within(dialog).findByText('Would allow')).toBeVisible()
+  expect(within(dialog).getByText(/actual-auditor/)).toBeVisible()
+  expect(post).toHaveBeenCalledWith(
+    '/api/request_plugin/moderation/sample',
+    {
+      instance_id: 'moderation-fixture',
+      engine: 'openai',
+      expected_config_version: 7,
+      expected_node: 'local',
+      prompt: '',
+      images: ['data:image/png;base64,Zml4dHVyZQ=='],
+      draft_config: { ...config, apiKey: 'temporary-fixture-key', apiKeys: [] },
+    },
+    expect.objectContaining({ signal: expect.any(AbortSignal) })
+  )
+  expect(put).not.toHaveBeenCalled()
+})
+
 test('a refused request shows the refusal instead of the changes', async () => {
   const { panel, user } = renderPanel(
     result({

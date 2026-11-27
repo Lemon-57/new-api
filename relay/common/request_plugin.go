@@ -36,7 +36,8 @@ type RequestPluginStep struct {
 	Findings   []RequestPluginFinding `json:"findings,omitempty"`
 	DurationMS int64                  `json:"duration_ms"`
 	// Error is the class of a failure.
-	Error string `json:"error_class,omitempty"`
+	Error        string `json:"error_class,omitempty"`
+	AuditFailure string `json:"audit_failure,omitempty"`
 }
 
 // RequestPluginRecord is the public log entry of a request plugin instance

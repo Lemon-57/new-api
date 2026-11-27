@@ -19,11 +19,13 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 
 	"github.com/gin-gonic/gin"
@@ -126,6 +128,7 @@ type replyTarget struct {
 	notice           jsplugin.LocalizedText
 	duration         time.Duration
 	errClass         string
+	auditFailure     string
 	detail           string
 	rejected         string
 	unchecked        bool
@@ -192,12 +195,13 @@ type replyStop struct {
 // replyCheck runs the reply hooks of one answer in pipeline order: each
 // instance reads what the previous one released.
 type replyCheck struct {
-	ctx     context.Context
-	call    Call
-	stream  bool
-	targets []*replyTarget
-	outputs map[int]*replyOutput
-	order   []int
+	ctx         context.Context
+	call        Call
+	stream      bool
+	targets     []*replyTarget
+	outputs     map[int]*replyOutput
+	order       []int
+	riskControl context.Context
 	// parts numbers the Responses output parts by output and content index.
 	parts map[[2]int]int
 	stop  *replyStop
@@ -205,6 +209,9 @@ type replyCheck struct {
 
 func newReplyCheck(ctx context.Context, plan *Plan, instances []*request_plugin_setting.Instance) *replyCheck {
 	check := &replyCheck{ctx: ctx, outputs: map[int]*replyOutput{}, parts: map[[2]int]int{}}
+	if !plan.dryRun {
+		check.riskControl = model.ActiveModerationRiskControl()
+	}
 	for _, instance := range instances {
 		check.targets = append(check.targets, &replyTarget{instance: instance, plugin: plan.plugins[instance.Plugin]})
 	}
@@ -261,6 +268,9 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 		inputs[i], output.pending, output.fed = output.pending, "", output.received
 	}
 	for position, target := range r.targets {
+		if target.instance.Plugin == moderationPluginKey && r.riskControl != nil && r.riskControl.Err() != nil {
+			target.skipped = true
+		}
 		var outputs []jsplugin.ReplyOutput
 		var members []int
 		for i, output := range batch {
@@ -373,10 +383,15 @@ func (r *replyCheck) releaseAll() {
 // steps and the record.
 func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOutput) (jsplugin.ReplyResult, error) {
 	call := r.call
+	managedAudit := managedContentModeration(target.plugin)
+	if managedAudit && !moderationAuditInScope(target.instance.Config, StageReply, call.Path, call.Model) {
+		return jsplugin.ReplyResult{Action: "pass"}, nil
+	}
 	tctx := jsplugin.TransformContext{
 		Stage:         StageReply,
 		Format:        call.Format,
 		Path:          call.Path,
+		Route:         call.Route,
 		Model:         call.Model,
 		UpstreamModel: call.UpstreamModel,
 		Group:         call.Group,
@@ -387,8 +402,21 @@ func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOut
 		Instance:      jsplugin.TransformInstance{ID: target.instance.ID, Name: target.instance.Name},
 		Config:        target.instance.Config,
 	}
+	ctx := r.ctx
+	liveModeration := target.instance.Plugin == moderationPluginKey && r.riskControl != nil
+	if liveModeration {
+		if r.riskControl.Err() != nil {
+			return jsplugin.ReplyResult{Action: "pass"}, nil
+		}
+		var stop func()
+		ctx, stop = service.WithModerationRiskControl(ctx, r.riskControl)
+		defer stop()
+	}
 	started := time.Now()
-	result, err := callModerationReply(r.ctx, target, tctx, r.stream, outputs)
+	result, err := callModerationReply(ctx, target, tctx, call.moderationAuditRequest(StageReply), r.stream, outputs, r.riskControl == nil)
+	if liveModeration && r.riskControl.Err() != nil {
+		return jsplugin.ReplyResult{Action: "pass"}, nil
+	}
 	target.duration += time.Since(started)
 	if err != nil {
 		target.action, target.errClass = "fail", jsplugin.TransformErrorFailed
@@ -399,6 +427,9 @@ func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOut
 		target.detail = target.errClass + ": " + err.Error()
 		if transformErr != nil && transformErr.Thrown != "" {
 			target.detail += ": " + transformErr.Thrown
+		}
+		if managedAudit && !target.plugin.Meta.Optional && !moderationRejectsHookFailure(target.instance.Config, call.User.ID) {
+			return jsplugin.ReplyResult{Action: "pass"}, nil
 		}
 		if !target.plugin.Meta.Optional {
 			target.rejected = string(types.ErrorCodeRequestPluginFailed)
@@ -441,16 +472,17 @@ func (r *replyCheck) steps() []Step {
 			continue
 		}
 		steps = append(steps, Step{RequestPluginStep: relaycommon.RequestPluginStep{
-			Instance:   target.instance.ID,
-			Name:       target.instance.Name,
-			Plugin:     target.instance.Plugin,
-			Version:    target.plugin.Meta.Version,
-			Stage:      StageReply,
-			Action:     target.action,
-			Effects:    target.masked,
-			Findings:   slices.Clone(target.findings),
-			DurationMS: target.duration.Milliseconds(),
-			Error:      target.errClass,
+			Instance:     target.instance.ID,
+			Name:         target.instance.Name,
+			Plugin:       target.instance.Plugin,
+			Version:      target.plugin.Meta.Version,
+			Stage:        StageReply,
+			Action:       target.action,
+			Effects:      target.masked,
+			Findings:     slices.Clone(target.findings),
+			DurationMS:   target.duration.Milliseconds(),
+			Error:        target.errClass,
+			AuditFailure: target.auditFailure,
 		}, Detail: target.detail})
 	}
 	return steps
@@ -958,6 +990,9 @@ func (w *replyWriter) finishWhole() {
 // stopError is the error the client gets for the stop, and logs a failure.
 func (w *replyWriter) stopError() *types.NewAPIError {
 	stop := w.check.stop
+	if !stop.failed && stop.status != 0 {
+		return newModerationBlockError(stop.message, stop.status)
+	}
 	var apiErr *types.NewAPIError
 	if stop.failed {
 		logger.LogWarn(w.c, common.LogText("request plugin instance %s (%s) failed at %s: %s", stop.instance, w.targetPlugin(stop.instance), StageReply, stop.class))
@@ -984,6 +1019,9 @@ func (w *replyWriter) targetPlugin(instance string) string {
 
 // replyErrorBody is an error as the client's format writes it.
 func replyErrorBody(c *gin.Context, format types.RelayFormat, apiErr *types.NewAPIError) gin.H {
+	if body := ContentAuditErrorBody(format, apiErr, c.GetString(common.RequestIdKey)); body != nil {
+		return body
+	}
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		return gin.H{"type": "error", "error": apiErr.ToClaudeError(upstreamURLs...)}

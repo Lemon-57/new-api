@@ -18,7 +18,15 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { ArrowDown, ArrowUp, Pencil, Play, Plus, Trash2 } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowUp,
+  KeyRound,
+  Pencil,
+  Play,
+  Plus,
+  Trash2,
+} from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -29,6 +37,7 @@ import { SectionPageLayout } from '@/components/layout'
 import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import {
   Table,
@@ -41,8 +50,12 @@ import {
 import { getEnabledModels, getGroups } from '@/features/channels/api'
 import { NodeSyncIndicator } from '@/features/system-info/components/node-sync-indicator'
 import {
+  MODERATION_PROXY_QUERY_KEY,
+  type RequestPluginConfig,
+  type RequestPluginConfigUpdate,
   listRequestPluginInstances,
   listRequestPluginOptions,
+  saveModerationRiskControl,
   saveRequestPluginInstances,
 } from '@/features/task-plugins/api'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
@@ -56,8 +69,16 @@ import {
 import type { RequestPluginInstance } from '@/features/task-plugins/types'
 import {
   getServerErrorMessage,
+  getServerErrorStatus,
   requireServerSuccess,
 } from '@/lib/server-error-message'
+
+import { CyberSessionPolicyDialog } from './components/CyberSessionPolicyDialog'
+import { ModerationAllowlistDialog } from './components/ModerationAllowlistDialog'
+import { ModerationMailDialog } from './components/ModerationMailDialog'
+import { ModerationProviderKeysDialog } from './components/ModerationProviderKeysDialog'
+import { ModerationProxyCatalogDialog } from './components/ModerationProxyCatalogDialog'
+import { SitePromptGuardDialog } from './components/SitePromptGuardDialog'
 
 /**
  * The request processing page: the instances in the order they run. Every
@@ -66,12 +87,32 @@ import {
 export function RequestProcessing() {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
-  const [editing, setEditing] = useState<RequestPluginInstance | 'new' | null>(
+  const [editing, setEditing] = useState<{
+    instance: RequestPluginInstance | 'new'
+    config: RequestPluginConfig
+    version: number
+  } | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{
+    instance: RequestPluginInstance
+    config: RequestPluginConfig
+    version: number
+  } | null>(null)
+  const [dryRunOpen, setDryRunOpen] = useState(false)
+  const [proxiesOpen, setProxiesOpen] = useState(false)
+  const [allowlistOpen, setAllowlistOpen] = useState(false)
+  const [cyberSessionOpen, setCyberSessionOpen] = useState(false)
+  const [mailTemplatesOpen, setMailTemplatesOpen] = useState(false)
+  const [siteGuardOpen, setSiteGuardOpen] = useState(false)
+  const [keyManager, setKeyManager] = useState<RequestPluginInstance | null>(
     null
   )
-  const [deleteTarget, setDeleteTarget] =
-    useState<RequestPluginInstance | null>(null)
-  const [dryRunOpen, setDryRunOpen] = useState(false)
+  const [confirmRiskVersion, setConfirmRiskVersion] = useState<number | null>(
+    null
+  )
+  const [confirmBlocking, setConfirmBlocking] = useState<{
+    request: RequestPluginConfigUpdate
+    fromEditor: boolean
+  } | null>(null)
   const instancesQuery = useQuery({
     queryKey: REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
     queryFn: listRequestPluginInstances,
@@ -89,14 +130,24 @@ export function RequestProcessing() {
     queryKey: ['enabled-models'],
     queryFn: async () => requireServerSuccess(await getEnabledModels()),
   })
-  const onSaved = (instances: RequestPluginInstance[]) =>
-    queryClient.setQueryData(REQUEST_PLUGIN_INSTANCES_QUERY_KEY, instances)
+  const onSaved = (config: RequestPluginConfig) => {
+    queryClient.setQueryData(REQUEST_PLUGIN_INSTANCES_QUERY_KEY, config)
+    void queryClient.invalidateQueries({ queryKey: MODERATION_PROXY_QUERY_KEY })
+  }
+  const reloadOnConflict = (error: unknown) => {
+    if (getServerErrorStatus(error) === 409) {
+      void queryClient.invalidateQueries({
+        queryKey: REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
+      })
+    }
+  }
   const listMutation = useMutation({
     mutationFn: saveRequestPluginInstances,
     onSuccess: (instances) => {
       onSaved(instances)
       setDeleteTarget(null)
     },
+    onError: reloadOnConflict,
   })
   const editorMutation = useMutation({
     mutationFn: saveRequestPluginInstances,
@@ -105,25 +156,80 @@ export function RequestProcessing() {
       onSaved(instances)
       setEditing(null)
     },
+    onError: reloadOnConflict,
   })
-  const instances = instancesQuery.data ?? []
+  const riskControlMutation = useMutation({
+    mutationFn: saveModerationRiskControl,
+    onSuccess: async () => {
+      setConfirmRiskVersion(null)
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
+        }),
+        queryClient.invalidateQueries({ queryKey: MODERATION_PROXY_QUERY_KEY }),
+      ])
+    },
+    onError: (error) => {
+      setConfirmRiskVersion(null)
+      reloadOnConflict(error)
+    },
+  })
+  const config = instancesQuery.data
+  const version = config?.config_version
+  const instances = config?.instances ?? []
   const plugins = pluginsQuery.data ?? []
+  const hasSavedProxies = plugins.some(
+    (plugin) =>
+      plugin.key === 'content-moderation' &&
+      plugin.configSchema?.properties?.openAIProxyId
+  )
   const instanceCounts: Record<string, number> = {}
   for (const instance of instances) {
     instanceCounts[instance.plugin] = (instanceCounts[instance.plugin] ?? 0) + 1
   }
   const groups = groupsQuery.data?.data ?? []
   const models = modelsQuery.data?.data ?? []
-  const busy = listMutation.isPending || editorMutation.isPending
+  const busy =
+    listMutation.isPending ||
+    editorMutation.isPending ||
+    riskControlMutation.isPending
+
+  const submitInstances = (
+    request: RequestPluginConfigUpdate,
+    previous: RequestPluginInstance[],
+    fromEditor: boolean
+  ) => {
+    const activeGuard = (item: RequestPluginInstance) =>
+      item.enabled &&
+      item.plugin === 'content-moderation' &&
+      item.config?.promptGuardMode === 'blocking'
+    const activatesBlocking =
+      !config?.site_prompt_guard_configured &&
+      request.instances.some(
+        (item) =>
+          activeGuard(item) &&
+          !previous.some((saved) => saved.id === item.id && activeGuard(saved))
+      )
+    if (activatesBlocking) {
+      setConfirmBlocking({ request, fromEditor })
+    } else if (fromEditor) {
+      editorMutation.mutate(request)
+    } else {
+      listMutation.mutate(request)
+    }
+  }
 
   const move = (index: number, offset: -1 | 1) => {
     const next = [...instances]
     ;[next[index], next[index + offset]] = [next[index + offset], next[index]]
-    listMutation.mutate(next)
+    if (version) {
+      listMutation.mutate({ instances: next, expected_config_version: version })
+    }
   }
   const openEditor = (instance: RequestPluginInstance | 'new') => {
+    if (!config || !version) return
     editorMutation.reset()
-    setEditing(instance)
+    setEditing({ instance, config, version })
   }
 
   let content = null
@@ -178,7 +284,7 @@ export function RequestProcessing() {
                       <Button
                         variant='ghost'
                         size='icon-sm'
-                        disabled={busy || index === 0}
+                        disabled={!version || busy || index === 0}
                         aria-label={t('Move {{name}} up', {
                           name: instance.name,
                         })}
@@ -189,7 +295,9 @@ export function RequestProcessing() {
                       <Button
                         variant='ghost'
                         size='icon-sm'
-                        disabled={busy || index === instances.length - 1}
+                        disabled={
+                          !version || busy || index === instances.length - 1
+                        }
                         aria-label={t('Move {{name}} down', {
                           name: instance.name,
                         })}
@@ -234,25 +342,43 @@ export function RequestProcessing() {
                   <TableCell>
                     <Switch
                       checked={instance.enabled}
-                      disabled={busy}
+                      disabled={!version || busy}
                       aria-label={t('Enable {{name}}', { name: instance.name })}
-                      onCheckedChange={(checked) =>
-                        listMutation.mutate(
-                          instances.map((item, itemIndex) =>
-                            itemIndex === index
-                              ? { ...item, enabled: checked }
-                              : item
-                          )
+                      onCheckedChange={(checked) => {
+                        if (!version) return
+                        submitInstances(
+                          {
+                            instances: instances.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, enabled: checked }
+                                : item
+                            ),
+                            expected_config_version: version,
+                          },
+                          instances,
+                          false
                         )
-                      }
+                      }}
                     />
                   </TableCell>
                   <TableCell>
                     <div className='flex justify-end gap-1'>
+                      {instance.plugin === 'content-moderation' && (
+                        <Button
+                          variant='ghost'
+                          size='icon-sm'
+                          disabled={!version || busy}
+                          aria-label={t('Manage Keys')}
+                          title={t('Manage Keys')}
+                          onClick={() => setKeyManager(instance)}
+                        >
+                          <KeyRound aria-hidden='true' />
+                        </Button>
+                      )}
                       <Button
                         variant='ghost'
                         size='icon-sm'
-                        disabled={busy}
+                        disabled={!version || busy}
                         aria-label={t('Edit {{name}}', { name: instance.name })}
                         onClick={() => openEditor(instance)}
                       >
@@ -261,11 +387,14 @@ export function RequestProcessing() {
                       <Button
                         variant='ghost'
                         size='icon-sm'
-                        disabled={busy}
+                        disabled={!version || busy}
                         aria-label={t('Delete {{name}}', {
                           name: instance.name,
                         })}
-                        onClick={() => setDeleteTarget(instance)}
+                        onClick={() => {
+                          if (!config || !version) return
+                          setDeleteTarget({ instance, config, version })
+                        }}
                       >
                         <Trash2 aria-hidden='true' />
                       </Button>
@@ -288,6 +417,15 @@ export function RequestProcessing() {
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           <NodeSyncIndicator topics={['options']} />
+          {hasSavedProxies && (
+            <Button
+              variant='outline'
+              disabled={busy}
+              onClick={() => setProxiesOpen(true)}
+            >
+              {t('Saved audit proxies')}
+            </Button>
+          )}
           <Button
             variant='outline'
             nativeButton={false}
@@ -297,22 +435,96 @@ export function RequestProcessing() {
           </Button>
           <Button
             variant='outline'
+            nativeButton={false}
+            render={<Link to='/request-processing/prompt-audit' />}
+          >
+            {t('Prompt Guard audits')}
+          </Button>
+          <Button
+            variant='outline'
+            disabled={busy}
+            onClick={() => setSiteGuardOpen(true)}
+          >
+            {t('Site Prompt Guard policy')}
+          </Button>
+          <Button
+            variant='outline'
             disabled={!instancesQuery.isSuccess}
             onClick={() => setDryRunOpen(true)}
           >
             <Play aria-hidden='true' />
             {t('Dry run')}
           </Button>
-          <Button
-            disabled={!instancesQuery.isSuccess || busy}
-            onClick={() => openEditor('new')}
-          >
+          <Button disabled={!version || busy} onClick={() => openEditor('new')}>
             <Plus aria-hidden='true' />
             {t('Add')}
           </Button>
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
           <div className='space-y-4'>
+            {config?.risk_control_enabled !== undefined && (
+              <div className='flex items-center justify-between gap-4 rounded-md border p-4'>
+                <div className='space-y-1'>
+                  <Label htmlFor='moderation-risk-control'>
+                    {t('Risk control')}
+                  </Label>
+                  <p
+                    id='moderation-risk-control-help'
+                    className='text-muted-foreground text-sm'
+                  >
+                    {t(
+                      'Controls live content moderation, Prompt Guard, and upstream CyberPolicy audit records. CyberPolicy session blocking has its own switch.'
+                    )}
+                  </p>
+                  <div className='flex flex-wrap gap-2'>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      className='h-auto min-h-8 whitespace-normal'
+                      disabled={!version || busy}
+                      onClick={() => setAllowlistOpen(true)}
+                    >
+                      {t('Risk control allowlist')}
+                    </Button>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      className='h-auto min-h-8 whitespace-normal'
+                      disabled={!version || busy}
+                      onClick={() => setCyberSessionOpen(true)}
+                    >
+                      {t('CyberPolicy session blocking')}
+                    </Button>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      className='h-auto min-h-8 whitespace-normal'
+                      disabled={!version || busy}
+                      onClick={() => setMailTemplatesOpen(true)}
+                    >
+                      {t('Moderation email templates')}
+                    </Button>
+                  </div>
+                </div>
+                <Switch
+                  id='moderation-risk-control'
+                  aria-describedby='moderation-risk-control-help'
+                  checked={config.risk_control_enabled}
+                  disabled={!version || busy}
+                  onCheckedChange={(enabled) => {
+                    if (!version) return
+                    if (enabled) {
+                      setConfirmRiskVersion(version)
+                    } else {
+                      riskControlMutation.mutate({
+                        risk_control_enabled: false,
+                        expected_config_version: version,
+                      })
+                    }
+                  }}
+                />
+              </div>
+            )}
             <p className='text-muted-foreground text-sm'>
               {t(
                 "Instances run from top to bottom. Those for all requests run first, then those for the request's group, then those a channel adds."
@@ -322,9 +534,36 @@ export function RequestProcessing() {
           </div>
         </SectionPageLayout.Content>
       </SectionPageLayout>
+      {proxiesOpen && (
+        <ModerationProxyCatalogDialog onClose={() => setProxiesOpen(false)} />
+      )}
+      {allowlistOpen && (
+        <ModerationAllowlistDialog onClose={() => setAllowlistOpen(false)} />
+      )}
+      {cyberSessionOpen && (
+        <CyberSessionPolicyDialog onClose={() => setCyberSessionOpen(false)} />
+      )}
+      {mailTemplatesOpen && (
+        <ModerationMailDialog onClose={() => setMailTemplatesOpen(false)} />
+      )}
+      {siteGuardOpen && (
+        <SitePromptGuardDialog
+          groups={groups}
+          onClose={() => setSiteGuardOpen(false)}
+        />
+      )}
+      {keyManager && (
+        <ModerationProviderKeysDialog
+          instance={keyManager}
+          onClose={() => setKeyManager(null)}
+        />
+      )}
       <RequestPluginInstanceEditor
+        hideLegacyPromptGuard={config?.site_prompt_guard_configured}
         open={editing !== null}
-        instance={editing === 'new' ? null : editing}
+        instance={
+          !editing || editing.instance === 'new' ? null : editing.instance
+        }
         plugins={plugins}
         instanceCounts={instanceCounts}
         groups={groups}
@@ -339,16 +578,21 @@ export function RequestProcessing() {
           if (!open) setEditing(null)
         }}
         onSave={(instance) => {
-          const index =
-            editing === 'new' || editing === null
-              ? -1
-              : instances.findIndex((item) => item.id === editing.id)
-          editorMutation.mutate(
-            index < 0
-              ? [...instances, instance]
-              : instances.map((item, itemIndex) =>
-                  itemIndex === index ? instance : item
-                )
+          if (!editing) return
+          const original = editing.instance
+          const previous = editing.config.instances
+          submitInstances(
+            {
+              instances:
+                original === 'new'
+                  ? [...previous, instance]
+                  : previous.map((item) =>
+                      item.id === original.id ? instance : item
+                    ),
+              expected_config_version: editing.version,
+            },
+            previous,
+            true
           )
         }}
       />
@@ -360,6 +604,50 @@ export function RequestProcessing() {
         groups={groups}
       />
       <ConfirmDialog
+        open={confirmRiskVersion !== null}
+        onOpenChange={(open) => {
+          if (!open && !riskControlMutation.isPending) {
+            setConfirmRiskVersion(null)
+          }
+        }}
+        title={t('Enable risk control?')}
+        desc={t(
+          'Saved moderation instances resume. Synchronous Prompt Guard can block requests.'
+        )}
+        confirmText={t('Enable')}
+        isLoading={riskControlMutation.isPending}
+        disabled={busy || confirmRiskVersion !== version}
+        handleConfirm={() => {
+          if (!confirmRiskVersion) return
+          riskControlMutation.mutate({
+            risk_control_enabled: true,
+            expected_config_version: confirmRiskVersion,
+            confirm_prompt_guard_blocking: true,
+          })
+        }}
+      />
+      <ConfirmDialog
+        open={Boolean(confirmBlocking)}
+        onOpenChange={(open) => {
+          if (!open) setConfirmBlocking(null)
+        }}
+        title={t('Enable synchronous Prompt Guard?')}
+        desc={t(
+          'Requests wait for Prompt Guard. A block or an unavailable audit service prevents the request from reaching the model.'
+        )}
+        confirmText={t('Enable')}
+        handleConfirm={() => {
+          if (!confirmBlocking) return
+          const request = {
+            ...confirmBlocking.request,
+            confirm_prompt_guard_blocking: true,
+          }
+          if (confirmBlocking.fromEditor) editorMutation.mutate(request)
+          else listMutation.mutate(request)
+          setConfirmBlocking(null)
+        }}
+      />
+      <ConfirmDialog
         open={Boolean(deleteTarget)}
         onOpenChange={(open) => {
           if (!open && !listMutation.isPending) setDeleteTarget(null)
@@ -367,16 +655,19 @@ export function RequestProcessing() {
         title={t('Delete instance?')}
         desc={t(
           '{{name}} stops processing requests, including on channels that added it.',
-          { name: deleteTarget?.name }
+          { name: deleteTarget?.instance.name }
         )}
         destructive
         isLoading={listMutation.isPending}
         confirmText={t('Delete')}
         handleConfirm={() => {
           if (!deleteTarget) return
-          listMutation.mutate(
-            instances.filter((instance) => instance.id !== deleteTarget.id)
-          )
+          listMutation.mutate({
+            instances: deleteTarget.config.instances.filter(
+              (instance) => instance.id !== deleteTarget.instance.id
+            ),
+            expected_config_version: deleteTarget.version,
+          })
         }}
       />
     </>

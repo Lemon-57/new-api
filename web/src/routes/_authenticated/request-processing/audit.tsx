@@ -11,5 +11,9 @@ export const Route = createFileRoute(
     const { auth } = useAuthStore.getState()
     if (auth.user?.role !== ROLE.SUPER_ADMIN) throw redirect({ to: '/403' })
   },
-  component: ModerationAudit,
+  component: ContentAuditPage,
 })
+
+function ContentAuditPage() {
+  return <ModerationAudit />
+}

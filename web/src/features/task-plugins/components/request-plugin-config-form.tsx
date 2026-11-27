@@ -22,15 +22,19 @@ import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { ParamOverrideEditorDialog } from '@/features/channels/components/dialogs/param-override-editor-dialog'
+import { resolveLocalizedText } from '@/lib/localized-text'
 
 import {
   requestPluginFieldKind,
   requestPluginFieldVisible,
+  usesIndependentModerationSuspension,
   type RequestPluginConfigDraft,
   type RequestPluginConfigRow,
   type RequestPluginFieldError,
 } from '../lib/request-plugins'
 import type { RequestPluginConfigSchema } from '../types'
+import { ModerationProxySelect } from './ModerationProxySelect'
+import { PromptGuardDraftProbe } from './PromptGuardDraftProbe'
 import { RequestPluginConfigField } from './request-plugin-config-field'
 import { RequestPluginConfigModelValues } from './request-plugin-config-model-values'
 import { RequestPluginConfigRows } from './request-plugin-config-rows'
@@ -38,6 +42,8 @@ import { TypeSafeThresholdFields } from './typesafe-threshold-fields'
 
 type RequestPluginConfigFormProps = {
   pluginKey: string
+  instanceId?: string
+  hideLegacyPromptGuard?: boolean
   schema?: RequestPluginConfigSchema
   draft: RequestPluginConfigDraft
   /** Every problem in the draft, keyed as fromRequestPluginConfigDraft does. */
@@ -52,11 +58,30 @@ type RequestPluginConfigFormProps = {
 
 /** The config form of an instance, generated from the plugin's configSchema. */
 export function RequestPluginConfigForm(props: RequestPluginConfigFormProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [visualField, setVisualField] = useState<string | null>(null)
   const [touched, setTouched] = useState<ReadonlySet<string>>(new Set())
   const properties = props.schema?.properties ?? {}
-  const entries = Object.entries(properties)
+  const independentSuspension = usesIndependentModerationSuspension(
+    props.pluginKey,
+    props.schema
+  )
+  const entries = Object.entries(properties).filter(
+    ([name]) =>
+      (!independentSuspension || name !== 'auditBanHits') &&
+      !(
+        props.pluginKey === 'content-moderation' &&
+        props.hideLegacyPromptGuard &&
+        name.startsWith('promptGuard')
+      ) &&
+      !(
+        props.pluginKey === 'content-moderation' &&
+        props.instanceId &&
+        ['apiKey', 'apiKeys', 'typeSafeApiKey', 'typeSafeApiKeys'].includes(
+          name
+        )
+      )
+  )
   if (entries.length === 0) {
     return (
       <p className='text-muted-foreground text-sm'>
@@ -80,6 +105,36 @@ export function RequestPluginConfigForm(props: RequestPluginConfigFormProps) {
           return null
         }
         const id = `request-plugin-config-${name}`
+        if (props.pluginKey === 'content-moderation') {
+          if (name === 'openAIProxyId' || name === 'typeSafeProxyId') {
+            const selected = props.draft[name]
+            const custom =
+              name === 'openAIProxyId' ? 'openAIProxy' : 'typeSafeProxy'
+            return (
+              <div key={name} className='px-4 py-3.5'>
+                <ModerationProxySelect
+                  id={id}
+                  label={resolveLocalizedText(field.title, i18n.language)}
+                  value={typeof selected === 'string' ? selected : ''}
+                  disabled={props.disabled}
+                  onChange={(value) =>
+                    props.onChange({
+                      ...props.draft,
+                      [name]: value,
+                      [custom]: '',
+                    })
+                  }
+                />
+              </div>
+            )
+          }
+          if (
+            (name === 'openAIProxy' && props.draft.openAIProxyId) ||
+            (name === 'typeSafeProxy' && props.draft.typeSafeProxyId)
+          ) {
+            return null
+          }
+        }
         const kind = requestPluginFieldKind(field)
         if (kind === 'modelValues') {
           return (
@@ -114,6 +169,19 @@ export function RequestPluginConfigForm(props: RequestPluginConfigFormProps) {
               disabled={props.disabled}
               errorFor={errorFor}
               onChange={(rows, path) => update(name, rows, path)}
+              renderRowFooter={
+                props.pluginKey === 'content-moderation' &&
+                name === 'promptGuardEndpoints'
+                  ? (row) => (
+                      <PromptGuardDraftProbe
+                        instanceId={props.instanceId}
+                        values={row.values}
+                        schema={field.items}
+                        disabled={props.disabled}
+                      />
+                    )
+                  : undefined
+              }
             />
           )
         }

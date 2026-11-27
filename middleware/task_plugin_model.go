@@ -39,6 +39,9 @@ func rewriteTaskPluginJSONModel(c *gin.Context, spelling string) error {
 	_ = storage.Close()
 	c.Set(common.KeyBodyStorage, newStorage)
 	c.Set(common.KeyRequestBody, nil)
+	if approved, _ := c.Get(contextKeyAuthorizedModelBody); approved == storage {
+		c.Set(contextKeyAuthorizedModelBody, newStorage)
+	}
 	c.Request.Body = io.NopCloser(newStorage)
 	c.Request.ContentLength = int64(len(patched))
 	return nil

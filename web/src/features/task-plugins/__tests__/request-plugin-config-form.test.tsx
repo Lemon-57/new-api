@@ -18,16 +18,19 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   within,
+  waitFor,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import type { TaskPluginOption } from '@/features/channels/api'
+import { api } from '@/lib/api'
 
 import { RequestPluginInstanceEditor } from '../components/request-plugin-instance-editor'
 import type { RequestPluginInstance } from '../types'
@@ -154,13 +157,26 @@ const moderationPlugin: TaskPluginOption = {
   transform: true,
   configSchema: {
     type: 'object',
-    required: ['url'],
     properties: {
+      baseUrl: {
+        type: 'string',
+        title: 'OpenAI Base URL',
+        format: 'url',
+        default: 'https://api.openai.com',
+        visibleWhen: { engine: ['openai'] },
+      },
       url: {
         type: 'string',
         title: 'Moderation endpoint',
         format: 'url',
-        default: 'https://api.openai.com/v1/moderations',
+        visibleWhen: { engine: ['openai'] },
+      },
+      typeSafeBaseUrl: {
+        type: 'string',
+        title: 'TypeSafe Base URL',
+        format: 'url',
+        default: 'https://api.typesafe.ai',
+        visibleWhen: { engine: ['typesafe'] },
       },
       apiKey: { type: 'string', title: 'API key', format: 'password' },
       engine: {
@@ -189,6 +205,48 @@ const moderationPlugin: TaskPluginOption = {
         enum: ['enforce', 'observe'],
         enumTitles: ['Enforce synchronously', 'Observe in the background'],
         default: 'enforce',
+      },
+      auditBanHits: {
+        type: 'integer',
+        title: 'Legacy effective suspension threshold',
+        default: 0,
+      },
+      auditAutoBanEnabled: { type: 'boolean', title: 'Automatic suspension' },
+      auditBanThreshold: {
+        type: 'integer',
+        title: 'Hits before automatic suspension',
+        minimum: 1,
+        maximum: 1000,
+      },
+      promptGuardEndpoints: {
+        type: 'array',
+        title: 'Prompt Guard endpoints',
+        items: {
+          type: 'object',
+          title: 'Review node',
+          required: ['name', 'url'],
+          properties: {
+            name: { type: 'string', title: 'Node name', maxLength: 64 },
+            urlMode: {
+              type: 'string',
+              title: 'Node address type',
+              enum: ['endpoint', 'base'],
+              enumTitles: ['Full endpoint URL', 'Base URL'],
+              default: 'endpoint',
+            },
+            url: {
+              type: 'string',
+              title: 'Node address',
+              format: 'url',
+            },
+            model: {
+              type: 'string',
+              title: 'Prompt Guard model',
+              default: 'guard-model',
+            },
+            key: { type: 'string', title: 'API key', format: 'password' },
+          },
+        },
       },
       typeSafeThresholds: {
         type: 'array',
@@ -232,15 +290,19 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function openEditor(pluginName: string) {
+async function openEditor(
+  pluginName: string,
+  instance: RequestPluginInstance | null = null,
+  moderation = moderationPlugin
+) {
   const user = userEvent.setup()
   const onSave = vi.fn<(instance: RequestPluginInstance) => void>()
   render(
     <QueryClientProvider client={new QueryClient()}>
       <RequestPluginInstanceEditor
         open
-        instance={null}
-        plugins={[imagePlugin, filterPlugin, moderationPlugin]}
+        instance={instance}
+        plugins={[imagePlugin, filterPlugin, moderation]}
         instanceCounts={{}}
         groups={[]}
         models={[]}
@@ -250,15 +312,223 @@ async function openEditor(pluginName: string) {
       />
     </QueryClientProvider>
   )
-  const picker = await screen.findByRole('dialog', {
-    name: 'Add request processing',
-  })
-  await user.click(
-    within(picker).getByRole('button', { name: new RegExp(pluginName) })
-  )
+  if (!instance) {
+    const picker = await screen.findByRole('dialog', {
+      name: 'Add request processing',
+    })
+    await user.click(
+      within(picker).getByRole('button', { name: new RegExp(pluginName) })
+    )
+  }
   const dialog = screen.getByRole('dialog')
   return { user, dialog, onSave }
 }
+
+test('each engine can select its own saved proxy without echoing the custom URL', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        config_version: 7,
+        proxies: [
+          { id: 'proxy-first', name: 'First proxy', in_use: false },
+          { id: 'proxy-second', name: 'Second proxy', in_use: true },
+        ],
+      },
+    },
+  })
+  const plugin: TaskPluginOption = {
+    ...moderationPlugin,
+    configSchema: {
+      type: 'object',
+      properties: {
+        ...moderationPlugin.configSchema?.properties,
+        openAIProxyId: {
+          type: 'string',
+          title: 'OpenAI saved proxy',
+          visibleWhen: { engine: ['openai'] },
+        },
+        openAIProxy: {
+          type: 'string',
+          title: 'OpenAI audit proxy',
+          format: 'password',
+          visibleWhen: { engine: ['openai'] },
+        },
+        typeSafeProxyId: {
+          type: 'string',
+          title: 'TypeSafe saved proxy',
+          visibleWhen: { engine: ['typesafe'] },
+        },
+      },
+    },
+  }
+  const { user, dialog, onSave } = await openEditor(
+    'Content moderation',
+    null,
+    plugin
+  )
+  const openAI = within(dialog).getByRole('combobox', {
+    name: 'OpenAI saved proxy',
+  })
+  await within(openAI).findByRole('option', { name: 'First proxy' })
+  await user.type(
+    within(dialog).getByLabelText('OpenAI audit proxy'),
+    'fixture-custom-proxy'
+  )
+  await user.selectOptions(openAI, 'proxy-first')
+  expect(within(dialog).queryByLabelText('OpenAI audit proxy')).toBeNull()
+  await user.click(
+    within(dialog).getByRole('combobox', { name: 'Moderation engine' })
+  )
+  await user.click(await screen.findByRole('option', { name: 'TypeSafe' }))
+  const typeSafe = within(dialog).getByRole('combobox', {
+    name: 'TypeSafe saved proxy',
+  })
+  await within(typeSafe).findByRole('option', { name: 'Second proxy' })
+  await user.selectOptions(typeSafe, 'proxy-second')
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  expect(onSave.mock.calls[0][0].config).toMatchObject({
+    engine: 'typesafe',
+    openAIProxyId: 'proxy-first',
+    typeSafeProxyId: 'proxy-second',
+  })
+  expect(onSave.mock.calls[0][0].config.openAIProxy).toBeUndefined()
+  expect(get).toHaveBeenCalledWith(
+    '/api/request_plugin/moderation/proxies',
+    expect.objectContaining({ signal: expect.any(AbortSignal) })
+  )
+})
+
+test('a new moderation instance enables automatic suspension at ten hits', async () => {
+  const { dialog } = await openEditor('Content moderation')
+  expect(
+    within(dialog).getByRole('switch', { name: 'Automatic suspension' })
+  ).toBeChecked()
+  expect(
+    within(dialog).getByRole('spinbutton', {
+      name: 'Hits before automatic suspension',
+    })
+  ).toHaveValue(10)
+  expect(
+    within(dialog).queryByText('Legacy effective suspension threshold')
+  ).toBeNull()
+})
+
+test('disabling a legacy suspension preserves its editable threshold', async () => {
+  const { user, dialog, onSave } = await openEditor('Content moderation', {
+    id: 'rp_suspension_fixture',
+    plugin: 'content-moderation',
+    name: 'Content moderation',
+    enabled: true,
+    global: true,
+    groups: [],
+    models: [],
+    config: { auditBanHits: 23 },
+  })
+  const toggle = within(dialog).getByRole('switch', {
+    name: 'Automatic suspension',
+  })
+  const threshold = within(dialog).getByRole('spinbutton', {
+    name: 'Hits before automatic suspension',
+  })
+  expect(toggle).toBeChecked()
+  expect(threshold).toHaveValue(23)
+  await user.click(toggle)
+  expect(toggle).not.toBeChecked()
+  expect(threshold).toHaveValue(23)
+  fireEvent.change(threshold, { target: { value: '31' } })
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  expect(onSave.mock.calls[0][0].config).toMatchObject({
+    auditAutoBanEnabled: false,
+    auditBanThreshold: 31,
+  })
+})
+
+test('tests an unsaved Prompt Guard Base URL without saving the instance', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        status: 'ok',
+        ok: true,
+        token_applied: true,
+        probe_method: 'models',
+        http_status: 200,
+        latency_ms: 17,
+      },
+    },
+  })
+  const { user, dialog, onSave } = await openEditor('Content moderation')
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Add Review node' })
+  )
+  const row = within(dialog).getByRole('listitem', { name: 'Review node 1' })
+  const probe = within(row).getByRole('button', { name: 'Test connection' })
+  expect(probe).toBeDisabled()
+  fireEvent.change(within(row).getByLabelText(/^Node name/), {
+    target: { value: 'Fixture scanner' },
+  })
+  await user.click(
+    within(row).getByRole('combobox', { name: 'Node address type' })
+  )
+  await user.click(await screen.findByRole('option', { name: 'Base URL' }))
+  const address = within(row).getByLabelText(/^Node address/, {
+    selector: 'input',
+  })
+  fireEvent.change(address, {
+    target: { value: 'https://guard.example.test/prefix' },
+  })
+  fireEvent.change(
+    within(row).getByLabelText(/^API key/, { selector: 'input' }),
+    { target: { value: 'draft-key-fixture' } }
+  )
+  await user.click(probe)
+  await waitFor(() =>
+    expect(within(row).getByRole('status')).toHaveTextContent(
+      'Available (200) · Model list · 17 ms · API key: Yes'
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/request_plugin/moderation/prompt_guard/probe',
+    {
+      draft: {
+        name: 'Fixture scanner',
+        url: 'https://guard.example.test/prefix',
+        urlMode: 'base',
+        key: 'draft-key-fixture',
+        model: 'guard-model',
+      },
+    },
+    expect.objectContaining({ signal: expect.any(AbortSignal) })
+  )
+  expect(onSave).not.toHaveBeenCalled()
+  expect(within(row).getByRole('status')).not.toHaveTextContent(
+    'draft-key-fixture'
+  )
+
+  let resolveProbe: (result: {
+    data: { success: boolean; data: { ok: boolean; probe_method: 'sample' } }
+  }) => void = () => {}
+  const slowProbe = new Promise<{
+    data: { success: boolean; data: { ok: boolean; probe_method: 'sample' } }
+  }>((resolve) => {
+    resolveProbe = resolve
+  })
+  post.mockReturnValueOnce(slowProbe)
+  await user.click(probe)
+  expect(probe).toBeDisabled()
+  fireEvent.change(address, {
+    target: { value: 'https://other.example.test/v1/chat/completions' },
+  })
+  expect(probe).toBeEnabled()
+  await act(async () =>
+    resolveProbe({
+      data: { success: true, data: { ok: true, probe_method: 'sample' } },
+    })
+  )
+  expect(within(row).getByRole('status')).toBeEmptyDOMElement()
+  expect(onSave).not.toHaveBeenCalled()
+})
 
 test('keeps a masked backup key when switching engines and saving', async () => {
   const { user, dialog, onSave } = await openEditor('Content moderation')
@@ -290,6 +560,31 @@ test('keeps a masked backup key when switching engines and saving', async () => 
   expect(onSave.mock.calls[0][0].config.apiKeys).toEqual([
     { key: 'sample-backup-key' },
   ])
+})
+
+test('keeps separate moderation Base URLs when switching the audit engine', async () => {
+  const { user, dialog, onSave } = await openEditor('Content moderation')
+  const openAI = within(dialog).getByLabelText(/^OpenAI Base URL/)
+  expect(openAI).toHaveValue('https://api.openai.com')
+  const endpoint = within(dialog).getByLabelText(/^Moderation endpoint/)
+  expect(endpoint).toHaveValue('')
+  fireEvent.change(openAI, { target: { value: 'https://review.test/openai' } })
+
+  await user.click(
+    within(dialog).getByRole('combobox', { name: 'Moderation engine' })
+  )
+  await user.click(await screen.findByRole('option', { name: 'TypeSafe' }))
+  expect(within(dialog).queryByLabelText(/^OpenAI Base URL/)).toBeNull()
+  const typeSafe = within(dialog).getByLabelText(/^TypeSafe Base URL/)
+  expect(typeSafe).toHaveValue('https://api.typesafe.ai')
+  fireEvent.change(typeSafe, { target: { value: 'https://review.test/jev' } })
+
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  expect(onSave.mock.calls[0][0].config).toMatchObject({
+    engine: 'typesafe',
+    baseUrl: 'https://review.test/openai',
+    typeSafeBaseUrl: 'https://review.test/jev',
+  })
 })
 
 async function chooseMode(
@@ -385,7 +680,9 @@ test('an out-of-range number shows its error while typing and blocks the save', 
 
 test('TypeSafe shows every default as an editable field and only saves changes', async () => {
   const { user, dialog, onSave } = await openEditor('Content moderation')
-  expect(within(dialog).queryByRole('spinbutton')).toBeNull()
+  expect(
+    within(dialog).queryByRole('group', { name: 'TypeSafe risk thresholds' })
+  ).toBeNull()
 
   await user.click(
     within(dialog).getByRole('combobox', { name: 'Moderation engine' })

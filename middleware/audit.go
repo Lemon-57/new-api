@@ -95,7 +95,22 @@ var auditRouteActions = map[string]string{
 	"POST /api/subscription/admin/bind":     "subscription.bind",
 
 	// 日志
-	"POST /api/system-task/log-cleanup": "log.cleanup_start",
+	"POST /api/system-task/log-cleanup":                                "log.cleanup_start",
+	"POST /api/request_plugin/moderation/audits/search":                "request_plugin.audit_records_searched",
+	"POST /api/request_plugin/moderation/audits/:id/full_prompt":       "request_plugin.audit_input_read",
+	"POST /api/request_plugin/moderation/prompt_guard/probe":           "request_plugin.prompt_guard_probe",
+	"PUT /api/request_plugin/moderation/prompt_guard/config":           "request_plugin.site_prompt_guard_updated",
+	"POST /api/request_plugin/moderation/keys/probe":                   "request_plugin.moderation_keys_probe",
+	"PUT /api/request_plugin/moderation/keys":                          "request_plugin.moderation_provider_keys_updated",
+	"POST /api/request_plugin/moderation/mail-template/preview":        "request_plugin.moderation_mail_previewed",
+	"PUT /api/request_plugin/moderation/mail-template":                 "request_plugin.moderation_mail_template_updated",
+	"PUT /api/request_plugin/moderation/risk-control":                  "request_plugin.risk_control_updated",
+	"PUT /api/request_plugin/moderation/cyber-session":                 "request_plugin.cyber_session_policy_updated",
+	"PUT /api/request_plugin/moderation/allowlist":                     "request_plugin.moderation_allowlist_updated",
+	"PUT /api/request_plugin/moderation/proxies":                       "request_plugin.moderation_proxies_updated",
+	"POST /api/request_plugin/moderation/sample":                       "request_plugin.moderation_sample",
+	"DELETE /api/request_plugin/moderation/risk_hashes/by_fingerprint": "request_plugin.risk_hash_removed",
+	"DELETE /api/request_plugin/moderation/risk_hashes/all":            "request_plugin.risk_hashes_cleared",
 }
 
 // beginAdminAudit 在管理/root 写操作进入 handler 前包装 ResponseWriter，
@@ -114,6 +129,9 @@ func beginAdminAudit(c *gin.Context) *auditResponseWriter {
 		ResponseWriter: c.Writer,
 		body:           bytes.NewBuffer(nil),
 		maxSize:        64 * 1024,
+	}
+	if c.FullPath() == "/api/request_plugin/moderation/audits/:id/full_prompt" {
+		writer.maxSize = 0
 	}
 	c.Writer = writer
 	return writer

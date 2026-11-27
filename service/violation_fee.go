@@ -54,8 +54,8 @@ func WrapAsViolationFeeGrokCSAM(err *types.NewAPIError) *types.NewAPIError {
 //
 // It must be called before retry decision logic.
 func NormalizeViolationFeeError(err *types.NewAPIError) *types.NewAPIError {
-	if err == nil {
-		return nil
+	if err == nil || IsUpstreamCyberPolicy(err) {
+		return err
 	}
 
 	if HasCSAMViolationMarker(err) {
@@ -71,7 +71,7 @@ func NormalizeViolationFeeError(err *types.NewAPIError) *types.NewAPIError {
 }
 
 func shouldChargeViolationFee(err *types.NewAPIError) bool {
-	if err == nil {
+	if err == nil || IsUpstreamCyberPolicy(err) {
 		return false
 	}
 	if err.GetErrorCode() == types.ErrorCodeViolationFeeGrokCSAM {

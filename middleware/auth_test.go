@@ -385,6 +385,65 @@ func middlewareBearerRequest(router *gin.Engine, path, token string) *httptest.R
 	return response
 }
 
+func TestSensitiveModerationActionsRequireRootDashboardSession(test *testing.T) {
+	setupDashboardAuthMiddlewareTest(test)
+	const legacy = "moderation-fixture-legacy"
+	root := createMiddlewarePATUser(test, "moderation-fixture-root", legacy)
+	require.NoError(test, model.DB.Model(root).Update("role", common.RoleRootUser).Error)
+	personal, _ := createMiddlewareScopedToken(test, root.Id, 0, "plugin:write")
+	browser, err := service.CreateLoginSession(root.Id, "password", "127.0.0.1", "moderation-fixture")
+	require.NoError(test, err)
+	user := createMiddlewarePATUser(test, "moderation-fixture-user", "other-fixture-legacy")
+	ordinary, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "moderation-fixture")
+	require.NoError(test, err)
+
+	router := gin.New()
+	accept := func(context *gin.Context) { context.Status(http.StatusNoContent) }
+	router.DELETE("/api/request_plugin/moderation/risk_hashes", RootAuth(), accept)
+	router.DELETE("/api/request_plugin/moderation/audits/:id/risk_hash", RootAuth(), accept)
+	router.POST("/api/request_plugin/moderation/prompt_guard/probe", RootAuth(), accept)
+	router.POST("/api/request_plugin/moderation/audits/:id/full_prompt", RootAuth(), accept)
+	router.GET("/api/request_plugin/moderation/audits", RootAuth(), accept)
+	router.GET("/api/request_plugin/moderation/prompt_guard/jobs", RootAuth(), accept)
+	router.DELETE("/api/request_plugin/moderation/audits/:id", RootAuth(), accept)
+	router.POST("/api/request_plugin/moderation/audits/batch-delete", RootAuth(), accept)
+	router.POST("/api/request_plugin/moderation/audits/delete-preview", RootAuth(), accept)
+	router.POST("/api/request_plugin/moderation/audits/delete-by-filter", RootAuth(), accept)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodDelete, "/api/request_plugin/moderation/risk_hashes"},
+		{http.MethodDelete, "/api/request_plugin/moderation/audits/3/risk_hash"},
+		{http.MethodPost, "/api/request_plugin/moderation/prompt_guard/probe"},
+		{http.MethodPost, "/api/request_plugin/moderation/audits/3/full_prompt"},
+		{http.MethodGet, "/api/request_plugin/moderation/audits"},
+		{http.MethodGet, "/api/request_plugin/moderation/prompt_guard/jobs"},
+		{http.MethodDelete, "/api/request_plugin/moderation/audits/3"},
+		{http.MethodPost, "/api/request_plugin/moderation/audits/batch-delete"},
+		{http.MethodPost, "/api/request_plugin/moderation/audits/delete-preview"},
+		{http.MethodPost, "/api/request_plugin/moderation/audits/delete-by-filter"},
+	} {
+		for _, fixture := range []struct {
+			name, token, code string
+			status            int
+		}{
+			{"root dashboard", browser.AccessToken, "", http.StatusNoContent},
+			{"root scoped token", personal, "AUTH_SESSION_REQUIRED", http.StatusForbidden},
+			{"root legacy token", legacy, "AUTH_SESSION_REQUIRED", http.StatusForbidden},
+			{"ordinary dashboard", ordinary.AccessToken, "AUTH_INSUFFICIENT_PRIVILEGE", http.StatusForbidden},
+		} {
+			test.Run(route.path+"/"+fixture.name, func(test *testing.T) {
+				request := httptest.NewRequest(route.method, route.path, nil)
+				request.Header.Set("Authorization", "Bearer "+fixture.token)
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, request)
+				assert.Equal(test, fixture.status, response.Code)
+				if fixture.code != "" {
+					assert.Contains(test, response.Body.String(), `"code":"`+fixture.code+`"`)
+				}
+			})
+		}
+	}
+}
+
 func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	setupDashboardAuthMiddlewareTest(t)
 	gin.SetMode(gin.TestMode)
