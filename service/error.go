@@ -92,6 +92,9 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 	CloseResponseBodyGracefully(resp)
+	if cyberPolicy := ParseUpstreamCyberPolicy(responseBody, resp.StatusCode); cyberPolicy != nil {
+		return cyberPolicy
+	}
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)
@@ -138,7 +141,7 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 }
 
 func ResetStatusCode(newApiErr *types.NewAPIError, statusCodeMappingStr string) {
-	if newApiErr == nil {
+	if newApiErr == nil || newApiErr.IsLocalContentAudit() || IsUpstreamCyberPolicy(newApiErr) {
 		return
 	}
 	if statusCodeMappingStr == "" || statusCodeMappingStr == "{}" {

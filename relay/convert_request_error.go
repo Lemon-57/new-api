@@ -13,7 +13,7 @@ import (
 func newConvertRequestFailedError(c *gin.Context, info *relaycommon.RelayInfo, err error) *types.NewAPIError {
 	// A request plugin's rejection or failure keeps its own status and code.
 	var pluginErr *types.NewAPIError
-	if errors.As(err, &pluginErr) && (pluginErr.GetErrorCode() == types.ErrorCodeRequestRejected || pluginErr.GetErrorCode() == types.ErrorCodeRequestPluginFailed) {
+	if errors.As(err, &pluginErr) && (pluginErr.IsLocalContentAudit() || pluginErr.GetErrorCode() == types.ErrorCodeRequestRejected || pluginErr.GetErrorCode() == types.ErrorCodeRequestPluginFailed) {
 		return pluginErr
 	}
 	var loss *types.ConversionLossError

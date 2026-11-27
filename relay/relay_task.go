@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -49,8 +51,8 @@ type TaskSubmitResult struct {
 // 该函数在控制器的重试循环之前调用一次，其结果通过 info 字段和上下文持久化。
 func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	// 检测 remix action
-	path := c.Request.URL.Path
-	if strings.Contains(path, "/v1/videos/") && strings.HasSuffix(path, "/remix") {
+	videoRemix := middleware.IsVideoRemixRoute(c)
+	if videoRemix {
 		info.Action = constant.TaskActionRemix
 	}
 
@@ -90,7 +92,9 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 			}
 		}
 	}
-
+	if accessErr := middleware.CheckTokenModelAccess(c, info.OriginModelName, ""); accessErr != nil {
+		return requestplugin.TaskError(accessErr)
+	}
 	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）
 	ch, err := model.GetChannelById(originTask.ChannelId, true)
 	if err != nil {
@@ -99,22 +103,36 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if ch.Status != common.ChannelStatusEnabled {
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
+	if videoRemix {
+		pin, pinned, _ := service.GetChannelConstraints(c).ResolvedPin()
+		if pinned && pin.ChannelId != ch.Id {
+			return service.TaskErrorWrapperLocal(errors.New("requested channel does not match the origin task"), "origin_task_channel_mismatch", http.StatusBadRequest)
+		}
+		resolvedGroup := service.ResolveOriginTaskGroup(c, info.OriginModelName, originTask.Group, ch.Id, pinned && pin.Source == dto.PinSourceToken)
+		if resolvedGroup == "" {
+			return service.TaskErrorWrapperLocal(errors.New(i18n.T(c, i18n.MsgDistributorGroupAccessDenied)), string(relaytypes.ErrorCodeAccessDenied), http.StatusForbidden)
+		}
+		if info.UsingGroup == "auto" {
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, resolvedGroup)
+			info.UsingGroup = resolvedGroup
+		}
+		info.OriginTaskID = originTask.GetUpstreamTaskID()
+	}
 	info.LockedChannel = ch
 
-	if originTask.ChannelId != info.ChannelId {
-		key, _, newAPIError := ch.GetNextEnabledKey()
-		if newAPIError != nil {
-			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode, common.UpstreamAddresses(c)...)
+	if originTask.ChannelId != common.GetContextKeyInt(c, constant.ContextKeyChannelId) {
+		if setupErr := middleware.SetupContextForSelectedChannel(c, ch, info.OriginModelName); setupErr != nil {
+			return service.TaskErrorWrapperLocal(setupErr, "channel_no_available_key", setupErr.StatusCode)
 		}
-		common.SetContextKey(c, constant.ContextKeyChannelKey, key)
-		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
-		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
-		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
-
-		info.ChannelBaseUrl = ch.GetBaseURL()
-		info.ChannelId = originTask.ChannelId
-		info.ChannelType = ch.Type
-		info.ApiKey = key
+	}
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, info.OriginModelName)
+	info.InitChannelMeta(c)
+	if _, pinned := c.Get(jsplugin.ContextKeyPinnedPlugin); videoRemix && !pinned && c.Value(jsplugin.ContextKeyPinnedEndpoint) == nil && c.Value(jsplugin.ContextKeyPinnedRoute) == nil {
+		generation := jsplugin.DefaultRegistry.Generation()
+		platform := cmp.Or(constant.TaskPlatform(c.GetString("platform")), GetTaskPlatform(c))
+		if plugin, found := ResolveTaskPluginForPlatform(generation, platform); found && plugin.Meta.Key == "sora" && requestplugin.SupportsConvertedTaskModeration(plugin) {
+			c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{Generation: generation, Plugin: plugin})
+		}
 	}
 
 	// 提取 remix 参数（时长、分辨率 → OtherRatios）
@@ -222,13 +240,13 @@ func relayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo, channelTest bo
 				return nil, taskErr
 			}
 		}
+		if apiErr := requestplugin.CheckHTTPCyberSession(c, true); apiErr != nil {
+			return nil, requestplugin.TaskError(apiErr)
+		}
 	}
 
 	// 1. 确定 platform → 创建适配器 → 验证请求
-	platform := constant.TaskPlatform(c.GetString("platform"))
-	if platform == "" {
-		platform = GetTaskPlatform(c)
-	}
+	platform := cmp.Or(constant.TaskPlatform(c.GetString("platform")), GetTaskPlatform(c))
 	platform, adaptor := getTaskAdaptorForRequest(c, platform)
 	if adaptor == nil {
 		code, message := TaskPlatformUnavailableError(platform)

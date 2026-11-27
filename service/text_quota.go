@@ -493,6 +493,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
+		if adminRejectReason == model.ModerationAuditCyberPolicy {
+			other.SetPublic("error_code", model.ModerationAuditCyberPolicy)
+		}
 	}
 	if summary.ImageTokens != 0 {
 		other.SetPublic("image", true)

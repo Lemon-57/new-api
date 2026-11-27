@@ -58,6 +58,7 @@ interface MultiSelectProps {
   options: Option[]
   selected: string[]
   onChange: (values: string[]) => void
+  onSearchChange?: (query: string) => void
   placeholder?: string
   className?: string
   allowCreate?: boolean
@@ -211,18 +212,23 @@ export function MultiSelect(props: MultiSelectProps) {
     [props]
   )
 
+  const updateSearch = (value: string) => {
+    setInputValue(value)
+    props.onSearchChange?.(value)
+  }
+
   const handleInputValueChange = (value: string) => {
     if (!props.allowCreate) {
-      setInputValue(value)
+      updateSearch(value)
       return
     }
     const parsed = splitDraft(value)
     if (parsed.completed.length > 0) {
       addValues(parsed.completed)
-      setInputValue(parsed.draft)
+      updateSearch(parsed.draft)
       return
     }
-    setInputValue(value)
+    updateSearch(value)
   }
 
   const handlePaste = (event: React.ClipboardEvent<HTMLInputElement>): void => {
@@ -241,7 +247,7 @@ export function MultiSelect(props: MultiSelectProps) {
     // A pasted batch is complete, including its final value. Read the clipboard
     // before the single-line input can strip newline separators.
     addValues(value.split(COMMA_REGEX))
-    setInputValue('')
+    updateSearch('')
   }
 
   const handleValueChange = (next: string[]) => {
@@ -250,7 +256,7 @@ export function MultiSelect(props: MultiSelectProps) {
     // UX patterns clear it. Clearing once a value is added makes batch picking
     // feel snappier and matches popular chip-style multiselects.
     if (next.length > props.selected.length) {
-      setInputValue('')
+      updateSearch('')
     }
   }
 
@@ -286,7 +292,7 @@ export function MultiSelect(props: MultiSelectProps) {
       if (!hasHighlight) {
         event.preventDefault()
         addValues([trimmedInput])
-        setInputValue('')
+        updateSearch('')
       }
     }
   }
@@ -299,6 +305,9 @@ export function MultiSelect(props: MultiSelectProps) {
       onValueChange={handleValueChange}
       inputValue={inputValue}
       onInputValueChange={handleInputValueChange}
+      itemToStringLabel={
+        props.onSearchChange ? (item) => labelMap.get(item) ?? item : undefined
+      }
       open={open}
       onOpenChange={setOpen}
       disabled={props.disabled}

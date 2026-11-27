@@ -47,6 +47,7 @@ import { Route as AuthenticatedProfileIndexRouteImport } from './routes/_authent
 import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/_authenticated/redemption-codes/index'
 import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
 import { Route as AuthenticatedRequestProcessingAuditRouteImport } from './routes/_authenticated/request-processing/audit'
+import { Route as AuthenticatedRequestProcessingPromptAuditRouteImport } from './routes/_authenticated/request-processing/prompt-audit'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
 import { Route as AuthenticatedSystemInfoIndexRouteImport } from './routes/_authenticated/system-info/index'
@@ -276,6 +277,12 @@ const AuthenticatedRequestProcessingAuditRoute =
     path: '/request-processing/audit',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedRequestProcessingPromptAuditRoute =
+  AuthenticatedRequestProcessingPromptAuditRouteImport.update({
+    id: '/request-processing/prompt-audit',
+    path: '/request-processing/prompt-audit',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSecurityIndexRoute =
   AuthenticatedSecurityIndexRouteImport.update({
     id: '/security/',
@@ -472,6 +479,7 @@ export interface FileRoutesByFullPath {
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/request-processing/audit': typeof AuthenticatedRequestProcessingAuditRoute
+  '/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
@@ -537,6 +545,7 @@ export interface FileRoutesByTo {
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
   '/request-processing/audit': typeof AuthenticatedRequestProcessingAuditRoute
+  '/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
@@ -606,6 +615,7 @@ export interface FileRoutesById {
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
   '/_authenticated/request-processing/audit': typeof AuthenticatedRequestProcessingAuditRoute
+  '/_authenticated/request-processing/prompt-audit': typeof AuthenticatedRequestProcessingPromptAuditRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
@@ -674,6 +684,7 @@ export interface FileRouteTypes {
     | '/errors/$error'
     | '/models/$section'
     | '/request-processing/audit'
+    | '/request-processing/prompt-audit'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/channels/'
@@ -739,6 +750,7 @@ export interface FileRouteTypes {
     | '/errors/$error'
     | '/models/$section'
     | '/request-processing/audit'
+    | '/request-processing/prompt-audit'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/channels'
@@ -807,6 +819,7 @@ export interface FileRouteTypes {
     | '/_authenticated/errors/$error'
     | '/_authenticated/models/$section'
     | '/_authenticated/request-processing/audit'
+    | '/_authenticated/request-processing/prompt-audit'
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/channels/'
@@ -1132,6 +1145,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRequestProcessingAuditRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/request-processing/prompt-audit': {
+      id: '/_authenticated/request-processing/prompt-audit'
+      path: '/request-processing/prompt-audit'
+      fullPath: '/request-processing/prompt-audit'
+      preLoaderRoute: typeof AuthenticatedRequestProcessingPromptAuditRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/security/': {
       id: '/_authenticated/security/'
       path: '/security'
@@ -1428,6 +1448,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
   AuthenticatedRequestProcessingAuditRoute: typeof AuthenticatedRequestProcessingAuditRoute
+  AuthenticatedRequestProcessingPromptAuditRoute: typeof AuthenticatedRequestProcessingPromptAuditRoute
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
@@ -1458,6 +1479,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
   AuthenticatedRequestProcessingAuditRoute:
     AuthenticatedRequestProcessingAuditRoute,
+  AuthenticatedRequestProcessingPromptAuditRoute:
+    AuthenticatedRequestProcessingPromptAuditRoute,
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,

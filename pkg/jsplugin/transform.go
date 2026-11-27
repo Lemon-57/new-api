@@ -98,14 +98,18 @@ type TransformContext struct {
 	Attempt       int               `json:"attempt"`
 	User          TransformUser     `json:"user"`
 	// Token is nil when the request has none.
-	Token    *TransformToken   `json:"token,omitempty"`
-	Instance TransformInstance `json:"instance"`
-	Config   json.RawMessage   `json:"config"`
+	Token                  *TransformToken                        `json:"token,omitempty"`
+	Instance               TransformInstance                      `json:"instance"`
+	Config                 json.RawMessage                        `json:"config"`
+	Route                  string                                 `json:"-"`
+	ModerationKeyword      func(string, string)                   `json:"-"`
+	ModerationImageHistory func(context.Context, [][32]byte) bool `json:"-"`
 	// Media gives the hook's utils the request's attachments; nil when the
 	// stage offers none.
 	Media MediaSource `json:"-"`
 	// keywordFields are the plugin's keywords format properties.
-	keywordFields []string
+	keywordFields     []string
+	moderationRequest *TransformRequest
 }
 
 type TransformMedia struct {
@@ -133,7 +137,9 @@ type TransformRequest struct {
 	Media   []TransformMedia  `json:"media,omitempty"`
 	Summary *TransformSummary `json:"summary,omitempty"`
 	// Form marks a Body that holds the text fields of a multipart form body.
-	Form bool `json:"form,omitempty"`
+	Form                bool `json:"form,omitempty"`
+	moderationPlainText *moderationPlainTextView
+	moderationPrepared  *moderationPreparedInput
 }
 
 type TransformFinding struct {
@@ -216,14 +222,31 @@ func (p *LoadedPlugin) CallTransform(ctx context.Context, tctx TransformContext,
 		failure.reason = "the plugin does not export it"
 		return TransformResult{}, failure
 	}
+	projectedIngress := tctx.Stage == "ingress" && slices.Contains(p.Meta.RequiredCapabilities, CapabilityModerationIngressView)
+	if projectedIngress {
+		var err error
+		if slices.Contains(p.Meta.RequiredCapabilities, CapabilityModerationPreparedInput) {
+			err = req.prepareModerationInput(ctx, &tctx, false)
+		} else {
+			err = req.projectModerationPlainText(ctx, tctx.Format)
+		}
+		if err != nil {
+			failure.classify(err)
+			return TransformResult{}, failure
+		}
+	}
 	request := map[string]any{"body": RawJSON(req.Body)}
+	if prepared := req.moderationPrepared; prepared != nil {
+		request["body"] = RawJSON(`{}`)
+		request["moderationInput"] = map[string]any{"selected": prepared.selected, "text": prepared.text, "keywordText": prepared.keywordText}
+	}
 	if req.Headers != nil {
 		request["headers"] = req.Headers
 	}
 	if req.Form {
 		request["form"] = true
 	}
-	if len(req.Media) > 0 {
+	if req.moderationPrepared == nil && len(req.Media) > 0 {
 		media := make([]any, 0, len(req.Media))
 		for _, item := range req.Media {
 			entry := map[string]any{"index": item.Index, "path": item.Path, "mimeType": item.MimeType, "bytes": item.Bytes}
@@ -252,6 +275,9 @@ func (p *LoadedPlugin) CallTransform(ctx context.Context, tctx TransformContext,
 	}
 	// utils.paramOverride reads the stage from tctx.
 	tctx.keywordFields = p.Meta.ConfigSchema.KeywordFields()
+	if p.Meta.Key == "content-moderation" && p.Engine.moderationInput && tctx.Stage == "ingress" {
+		tctx.moderationRequest = &req
+	}
 	callCtx := context.WithValue(ctx, transformContextKey{}, &tctx)
 	result, effects, err := p.Engine.CallPathWithMemberJSON(callCtx, 0, "effects", tctx.Stage, nil, p.transformHookContext(&tctx), request)
 	if err != nil {
@@ -259,6 +285,9 @@ func (p *LoadedPlugin) CallTransform(ctx context.Context, tctx TransformContext,
 		return TransformResult{}, failure
 	}
 	decoded, reason := decodeTransformResult(result, effects)
+	if reason == "" && projectedIngress && len(decoded.Effects) > 0 {
+		reason = "content moderation ingress with a projected view cannot return effects"
+	}
 	if reason != "" {
 		failure.Class, failure.reason = TransformErrorResult, reason
 		return TransformResult{}, failure

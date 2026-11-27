@@ -12,20 +12,27 @@ import (
 )
 
 const (
-	CapabilityJSONClone       = "json-clone@1"
-	CapabilitySubmitSSEDelta  = "submit-sse-delta@1"
-	CapabilityJSONOrder       = "json-order@1"
-	CapabilityDurationAuto    = "duration-auto@1"
-	CapabilityModerationAudit = "moderation-audit@1"
-	MaxJSONToolBytes          = 1 << 20
-	maxJSONToolDepth          = 32
-	maxJSONToolNodes          = 32768
-	maxJSONChanges            = 256
+	CapabilityJSONClone               = "json-clone@1"
+	CapabilitySubmitSSEDelta          = "submit-sse-delta@1"
+	CapabilityJSONOrder               = "json-order@1"
+	CapabilityDurationAuto            = "duration-auto@1"
+	CapabilityModerationAudit         = "moderation-audit@1"
+	CapabilityModerationInput         = "moderation-input@1"
+	CapabilityModerationIngressView   = "moderation-ingress-view@1"
+	CapabilityModerationPreparedInput = "moderation-prepared-input@1"
+	CapabilityModerationBaseURL       = "moderation-base-url@1"
+	CapabilityModerationProxyRef      = "moderation-proxy-ref@1"
+	MaxJSONToolBytes                  = 1 << 20
+	maxJSONToolDepth                  = 32
+	maxJSONToolNodes                  = 32768
+	maxJSONChanges                    = 256
 )
 
 // HasCapability describes host APIs independently of a plugin's mutable globals.
 func HasCapability(name string) bool {
-	return name == CapabilityJSONClone || name == CapabilitySubmitSSEDelta || name == CapabilityJSONOrder || name == CapabilityDurationAuto || name == CapabilityModerationAudit
+	return name == CapabilityJSONClone || name == CapabilitySubmitSSEDelta || name == CapabilityJSONOrder || name == CapabilityDurationAuto ||
+		name == CapabilityModerationAudit || name == CapabilityModerationInput || name == CapabilityModerationBaseURL || name == CapabilityModerationProxyRef ||
+		name == CapabilityModerationIngressView || name == CapabilityModerationPreparedInput
 }
 
 // ValidateJSONPath checks a path into a JSON document by the rules of a JSON

@@ -215,6 +215,49 @@ export function requestPluginConfigDefaults(
  */
 export type RequestPluginConfigDraft = Record<string, unknown>
 
+export function usesIndependentModerationSuspension(
+  pluginKey: string | undefined,
+  schema: RequestPluginConfigShape | undefined
+): boolean {
+  return (
+    pluginKey === 'content-moderation' &&
+    schema?.properties?.auditAutoBanEnabled?.type === 'boolean' &&
+    schema?.properties?.auditBanThreshold?.type === 'integer'
+  )
+}
+
+export function requestPluginInstanceConfigDraft(
+  pluginKey: string | undefined,
+  schema: RequestPluginConfigShape | undefined,
+  saved?: Record<string, unknown>
+): RequestPluginConfigDraft {
+  const defaults = requestPluginConfigDefaults(schema)
+  if (pluginKey !== 'content-moderation') {
+    return toRequestPluginConfigDraft(schema, saved ?? defaults)
+  }
+  const config = { ...defaults, ...saved }
+  if (usesIndependentModerationSuspension(pluginKey, schema)) {
+    const legacyHits =
+      typeof config.auditBanHits === 'number' ? config.auditBanHits : 0
+    const explicit = typeof config.auditAutoBanEnabled === 'boolean'
+    const preferred = config.auditBanThreshold
+    let threshold = legacyHits > 0 ? legacyHits : 10
+    if (
+      (explicit || legacyHits <= 0) &&
+      typeof preferred === 'number' &&
+      preferred > 0
+    ) {
+      threshold = preferred
+    }
+    config.auditAutoBanEnabled = explicit
+      ? config.auditAutoBanEnabled
+      : saved === undefined || legacyHits > 0
+    config.auditBanThreshold = Math.min(threshold, 1000)
+    config.auditBanHits = 0
+  }
+  return toRequestPluginConfigDraft(schema, config)
+}
+
 export function toRequestPluginConfigDraft(
   schema: RequestPluginConfigShape | undefined,
   config: Record<string, unknown>

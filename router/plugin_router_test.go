@@ -2,9 +2,11 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,11 +23,14 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -922,6 +927,268 @@ func TestProductionPluginNativeQueryTraversesInnerRouter(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), `"task_status":"succeed"`)
 	assert.NotContains(t, recorder.Body.String(), "private_upstream_id")
 	assert.NotContains(t, recorder.Body.String(), "secret.example")
+}
+
+func TestSystemOneModerationPrecedesUnavailableChannel(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.SystemTask{}, &model.Channel{}, &model.Task{}, &model.Log{},
+		&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}, &model.ContentModerationIncident{}, &model.ContentModerationSuspension{}, &model.PromptGuardJob{}))
+	providers := registerRelayPlugin(t, routerPluginSource("typesafe", "1.0.0", `[{method:"POST",path:"/v1/systemone",type:"submit"}]`))
+	moderation, found := jsplugin.DefaultRegistry.GetIgnoringMasterSwitch("content-moderation")
+	require.True(t, found)
+	user := model.User{Username: "systemone-admission-fixture", Status: common.UserStatusEnabled, Group: "default", Quota: 10000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "systemoneadmissionkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 1000}
+	require.NoError(t, model.DB.Create(&token).Error)
+	credential := "sk-" + token.Key
+	outer := gin.New()
+	outer.Use(middleware.RequestId(), middleware.BodyStorageCleanup())
+	SetRelayRouter(outer)
+	SetTaskPluginProtocolRouter(outer)
+	SetVideoRouter(outer)
+	SetTaskRouter(outer)
+	nativeRegistry := jsplugin.NewRegistry()
+	require.NoError(t, nativeRegistry.ReplaceOverrides([]*jsplugin.LoadedPlugin{providers}))
+	require.NoError(t, nativeRegistry.SetGenerationPreparer(newPluginGenerationBuilder(outer.Routes(), nil, productionPluginRouteHandlers).prepare))
+	outer.NoRoute((&pluginRouteDispatcher{registry: nativeRegistry}).dispatch)
+
+	var scans atomic.Int32
+	guard := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		scans.Add(1)
+		body, err := io.ReadAll(request.Body)
+		if !assert.NoError(t, err) {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		verdict := "Safety: Safe\nCategories: None"
+		if strings.Contains(gjson.GetBytes(body, "messages.0.content").Str, "guard review fixture") {
+			verdict = "Safety: Unsafe\nCategories: Violent"
+		}
+		_, _ = fmt.Fprintf(writer, `{"choices":[{"message":{"content":%q}}]}`, verdict)
+	}))
+	t.Cleanup(guard.Close)
+	previousInstances, err := common.Marshal(request_plugin_setting.GetInstances())
+	require.NoError(t, err)
+	previousOptions, previousSecret, previousErrorLog := common.OptionMap, common.CryptoSecret, constant.ErrorLogEnabled
+	previousRisk := model.ActiveModerationRiskControl().Err() == nil
+	common.OptionMap, common.CryptoSecret, constant.ErrorLogEnabled = make(map[string]string), "systemone-admission-proof-fixture", true
+	t.Cleanup(func() {
+		require.Eventually(t, func() bool {
+			queues := service.ModerationQueueStatuses()
+			return queues["records"].Active+queues["records"].Pending == 0
+		}, 4*time.Second, 10*time.Millisecond)
+		ctx := context.Background()
+		require.NoError(t, model.DB.Where(&model.Option{Key: model.SitePromptGuardOption}).Delete(&model.Option{}).Error)
+		version, err := model.ReadRequestPluginConfigVersion(ctx)
+		require.NoError(t, err)
+		version, err = model.SaveRequestPluginConfig(ctx, version, string(previousInstances))
+		require.NoError(t, err)
+		_, err = model.SaveModerationRiskControl(ctx, version, previousRisk)
+		require.NoError(t, err)
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		common.OptionMap, common.CryptoSecret, constant.ErrorLogEnabled = previousOptions, previousSecret, previousErrorLog
+	})
+	version, err := model.ReadRequestPluginConfigVersion(t.Context())
+	require.NoError(t, err)
+	version, err = model.SaveModerationRiskControl(t.Context(), version, true)
+	require.NoError(t, err)
+	const reviewInstances = `[{"id":"systemone-review","name":"System One review","plugin":"content-moderation","enabled":true,"global":true,"config":{"auditKeywordMode":"keyword_only","auditKeywords":"review fixture keyword","blockStatus":422,"blockMessage":"Revise the System One sample","auditAutoBanEnabled":false,"auditEmailOnHit":false}}]`
+	version, err = model.SaveRequestPluginConfig(t.Context(), version, reviewInstances)
+	require.NoError(t, err)
+	_, err = model.SaveSitePromptGuard(t.Context(), version, model.SitePromptGuardPolicy{AllGroups: true,
+		Config: []byte(fmt.Sprintf(`{"promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"fixture","url":%q}]}`, guard.URL))})
+	require.NoError(t, err)
+
+	const benign = `{"model":"model","questions":{"review":{"type":"noul","instructions":"Check a caption"}},"state":"ordinary test text","extension":{"label":"preview"}}`
+	const blocked = `{"model":"model","questions":{"review fixture keyword":{"type":"noul","instructions":"Check a caption"}},"state":"guard review fixture"}`
+	const guardOnly = `{"model":"model","questions":{"review":{"type":"noul","instructions":"Check a caption"}},"state":"data: guard review fixture"}`
+	call := func(path, body, bearer, proof string) *httptest.ResponseRecorder {
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		request := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			request.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if proof != "" {
+			request.Header.Set(service.ModerationSystemOneProofHeader, proof)
+		}
+		response := httptest.NewRecorder()
+		outer.ServeHTTP(response, request)
+		return response
+	}
+	t.Run("model permissions precede both audits on HTTP and task requests", func(t *testing.T) {
+		restricted := model.Token{UserId: user.Id, Key: "systemonemodelscopetest", Status: common.TokenStatusEnabled, ExpiredTime: -1,
+			RemainQuota: 1000, ModelLimitsEnabled: true, ModelLimits: "model"}
+		require.NoError(t, model.DB.Create(&restricted).Error)
+		before := scans.Load()
+		for _, fixture := range []struct{ path, body string }{
+			{"/v1/responses", `{"model":"model","Model":"other-model","input":"review fixture keyword"}`},
+			{"/v1/chat/completions", `{"model":"model","Model":"other-model","messages":[{"role":"user","content":"review fixture keyword"}]}`},
+			{"/v1/systemone", strings.Replace(blocked, `"model":"model"`, `"model":"model","Model":"other-model"`, 1)},
+			{"/v1/tasks/typesafe", strings.Replace(blocked, `"model":"model"`, `"model":"model","Model":"other-model"`, 1)},
+		} {
+			response := call(fixture.path, fixture.body, "sk-"+restricted.Key, "")
+			assert.Equal(t, http.StatusForbidden, response.Code, "%s: %s", fixture.path, response.Body.String())
+		}
+		invalidJSON := call("/v1/systemone", "\ufeff"+blocked, "sk-"+restricted.Key, "")
+		assert.Equal(t, http.StatusBadRequest, invalidJSON.Code, invalidJSON.Body.String())
+		var form bytes.Buffer
+		writer := multipart.NewWriter(&form)
+		require.NoError(t, writer.WriteField("model", "model"))
+		require.NoError(t, writer.WriteField("model", "other-model"))
+		require.NoError(t, writer.WriteField("prompt", "review fixture keyword"))
+		require.NoError(t, writer.WriteField("request", blocked))
+		require.NoError(t, writer.Close())
+		for _, fixture := range []struct {
+			path   string
+			status int
+		}{{"/v1/images/edits", http.StatusBadRequest}, {"/v1/systemone", http.StatusForbidden}} {
+			request := httptest.NewRequest(http.MethodPost, fixture.path, bytes.NewReader(form.Bytes()))
+			request.Header.Set("Authorization", "Bearer sk-"+restricted.Key)
+			request.Header.Set("Content-Type", writer.FormDataContentType())
+			response := httptest.NewRecorder()
+			outer.ServeHTTP(response, request)
+			assert.Equal(t, fixture.status, response.Code, "%s: %s", fixture.path, response.Body.String())
+		}
+
+		admin := model.User{Username: "pinned-model-scope-fixture", Status: common.UserStatusEnabled, Group: "default", Role: common.RoleAdminUser, Quota: 10000, AffCode: "pin_scope"}
+		require.NoError(t, model.DB.Create(&admin).Error)
+		pinned := model.Token{UserId: admin.Id, Key: "systemonepinnedscopetest", Status: common.TokenStatusEnabled, ExpiredTime: -1,
+			RemainQuota: 1000, ModelLimitsEnabled: true, ModelLimits: "other-model"}
+		require.NoError(t, model.DB.Create(&pinned).Error)
+		channel := model.Channel{Name: "pinned audit fixture", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Group: "default", Models: "model", Key: "fixture"}
+		require.NoError(t, model.DB.Create(&channel).Error)
+		response := call("/v1/responses", `{"model":"model","input":"review fixture keyword"}`, fmt.Sprintf("sk-%s-%d", pinned.Key, channel.Id), "")
+		assert.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+		assert.Equal(t, before, scans.Load(), "unauthorized requests must never reach Prompt Guard")
+		var rows int64
+		require.NoError(t, model.DB.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&rows).Error)
+		assert.Zero(t, rows)
+	})
+	t.Run("valid System One shapes reach moderation with no route", func(test *testing.T) {
+		fixtures := []string{
+			`{"model":"model","state":"caption","questions":{"caption":{"type":"noul","criteria":{"true":["yes",null],"false":null}}},"stream":null}`,
+			`{"model":"model","state":{"caption":"ordinary text"},"questions":{"label":{"type":"choice","instructions":null,"criteria":{}}},"stream":false}`,
+			`{"model":"model","state":["caption"],"questions":{"quality":{"type":"score","criteria":[{"level":"low"},["high"]]}}}`,
+			`{"model":"model","state":"caption","questions":{"region":{"type":"box"}},"assets":{"caption":"reference"}}`,
+		}
+		for _, body := range fixtures {
+			before := scans.Load()
+			response := call("/v1/systemone", body, credential, "")
+			assert.Equal(test, http.StatusServiceUnavailable, response.Code, response.Body.String())
+			assert.Greater(test, scans.Load(), before)
+		}
+	})
+	for _, path := range []string{"/v1/systemone", "/typesafe/v1/systemone", "/v1/tasks/typesafe"} {
+		t.Run(path, func(t *testing.T) {
+			before := scans.Load()
+			denied := call(path, blocked, credential, "invalid-proof-fixture")
+			assert.Equal(t, 422, denied.Code, denied.Body.String())
+			assert.JSONEq(t, `{"type":"error","error":{"type":"content_policy_violation","message":"Revise the System One sample"}}`, denied.Body.String())
+			assert.Equal(t, before+1, scans.Load(), "content moderation keeps priority when Prompt Guard also blocks")
+			guardDenied := call(path, guardOnly, credential, "")
+			assert.Equal(t, http.StatusForbidden, guardDenied.Code, guardDenied.Body.String())
+			assert.Equal(t, "error", gjson.Get(guardDenied.Body.String(), "type").Str)
+			assert.Equal(t, "permission_error", gjson.Get(guardDenied.Body.String(), "error.type").Str)
+			assert.Equal(t, service.PromptGuardBlocked, gjson.Get(guardDenied.Body.String(), "error.code").Str)
+			allowed := call(path, benign, credential, "")
+			assert.Equal(t, http.StatusServiceUnavailable, allowed.Code, allowed.Body.String())
+			if path == "/v1/tasks/typesafe" {
+				assert.Equal(t, "model_not_found", gjson.Get(allowed.Body.String(), "error.code").Str)
+			} else {
+				assert.Equal(t, "server_error", gjson.Get(allowed.Body.String(), "code").Str)
+			}
+			beforeUnauthorized := scans.Load()
+			assert.Equal(t, http.StatusUnauthorized, call(path, blocked, "", "invalid-proof-fixture").Code)
+			assert.Equal(t, beforeUnauthorized, scans.Load(), "unauthenticated requests do not reach the scanner")
+		})
+	}
+	for _, path := range []string{"/v1/videos", "/v1/video/generations"} {
+		t.Run(path, func(t *testing.T) {
+			denied := call(path, `{"model":"unknown-video-fixture","prompt":"review fixture keyword"}`, credential, "")
+			assert.Equal(t, 422, denied.Code, denied.Body.String())
+			assert.Equal(t, "content_policy_violation", gjson.Get(denied.Body.String(), "code").Str)
+			assert.Equal(t, "Revise the System One sample", gjson.Get(denied.Body.String(), "message").Str)
+		})
+	}
+	for _, fixture := range []struct {
+		name, path, body, change string
+		status                   int
+	}{
+		{"signed scanner request", "/v1/systemone", blocked, "", http.StatusServiceUnavailable},
+		{"signed scanner request on native alias", "/typesafe/v1/systemone", blocked, "", http.StatusServiceUnavailable},
+		{"valid JSON preserves a scanner proof's original bytes", "/v1/systemone", strings.Replace(blocked, `"guard review fixture"`, "\"guard review fixture\x7f\"", 1), "", http.StatusServiceUnavailable},
+		{"signed body no longer matches", "/v1/systemone", blocked, "caption", 422},
+		{"generic submission does not accept the native scanner proof", "/v1/tasks/typesafe", blocked, "", 422},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			records := make(chan *httptest.ResponseRecorder, 1)
+			receiver := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				assert.NotEmpty(t, request.Header.Get(service.ModerationSystemOneProofHeader))
+				if fixture.change != "" {
+					changed := "\ufeff" + fixture.body
+					if fixture.change == "caption" {
+						changed = strings.Replace(fixture.body, "Check a caption", "Check another caption", 1)
+					}
+					request.Body = io.NopCloser(strings.NewReader(changed))
+					request.ContentLength = int64(len(changed))
+				}
+				response := httptest.NewRecorder()
+				outer.ServeHTTP(response, request)
+				records <- response
+				writer.WriteHeader(response.Code)
+			}))
+			t.Cleanup(receiver.Close)
+			endpoint := receiver.URL + fixture.path
+			settings, err := moderation.ValidateConfig([]byte(fmt.Sprintf(`{"engine":"typesafe","typeSafeUrl":%q,"typeSafeApiKey":%q,"auditRetryCount":0}`, endpoint, credential)))
+			require.NoError(t, err)
+			before := scans.Load()
+			_, err = service.RequestPluginFetcher(moderation, settings)(service.WithIsolatedModerationKeyPool(t.Context()), jsplugin.FetchRequest{
+				Method: http.MethodPost, URL: endpoint, Hook: "ingress", Body: fixture.body, Headers: map[string]string{"Content-Type": "application/json"},
+			})
+			require.Error(t, err, "the fixture deliberately exposes no eligible channel")
+			select {
+			case response := <-records:
+				assert.Equal(t, fixture.status, response.Code, response.Body.String())
+				if fixture.status == 422 {
+					assert.Equal(t, "content_policy_violation", gjson.Get(response.Body.String(), "error.type").Str)
+					assert.Equal(t, before+1, scans.Load())
+				} else {
+					assert.Equal(t, "server_error", gjson.Get(response.Body.String(), "code").Str)
+					assert.Equal(t, before, scans.Load(), "a verified internal call neither recurses nor runs Prompt Guard")
+				}
+			default:
+				t.Fatal("the internal moderation fetch did not reach the native route")
+			}
+		})
+	}
+	var taskCount, consumeCount int64
+	require.NoError(t, model.DB.Model(&model.Task{}).Count(&taskCount).Error)
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("type = ?", model.LogTypeConsume).Count(&consumeCount).Error)
+	assert.Zero(t, taskCount)
+	assert.Zero(t, consumeCount)
+	var stored model.User
+	require.NoError(t, model.DB.First(&stored, user.Id).Error)
+	assert.Equal(t, user.Quota, stored.Quota)
+	assert.Zero(t, stored.UsedQuota)
+	var storedToken model.Token
+	require.NoError(t, model.DB.First(&storedToken, token.Id).Error)
+	assert.Equal(t, token.RemainQuota, storedToken.RemainQuota)
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		rows, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{UserID: user.Id, Decision: model.ModerationAuditBlock, Limit: 32})
+		if assert.NoError(check, err) {
+			perModel := make(map[string]int)
+			for _, row := range rows {
+				perModel[row.Model]++
+				assert.Equal(check, "ingress", row.Stage)
+				assert.Empty(check, row.InputExcerpt)
+			}
+			assert.Equal(check, map[string]int{"model": 13, "unknown-video-fixture": 2}, perModel, "admitted inputs record both engines; invalid and verified internal calls record neither")
+		}
+	}, 4*time.Second, 10*time.Millisecond)
+
 }
 
 // On the built-in plugin whose vendor uses it, a native route takes the

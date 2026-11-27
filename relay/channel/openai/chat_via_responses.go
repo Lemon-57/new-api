@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -31,6 +32,10 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	if cyberPolicy := service.ParseUpstreamCyberPolicy(body, resp.StatusCode); cyberPolicy != nil {
+		requestplugin.RecordUpstreamCyberPolicy(c, info, resp.StatusCode, cyberPolicy)
+		return nil, cyberPolicy
 	}
 
 	if err := common.Unmarshal(body, &responsesResp); err != nil {
@@ -93,6 +98,12 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
 		service.ObserveResponsesOutcome(info, &streamResp)
+		if cyberPolicy := service.ParseUpstreamCyberPolicy(common.StringToByteSlice(data), http.StatusOK); cyberPolicy != nil {
+			info.StreamStatus.MarkFailed(string(cyberPolicy.GetErrorCode()), "invalid_request_error", http.StatusOK)
+			requestplugin.RecordUpstreamCyberPolicy(c, info, http.StatusOK, cyberPolicy)
+			streamErr = cyberPolicy
+			break
+		}
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
 		case "response.completed", "response.done", "response.incomplete":
@@ -279,6 +290,18 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		if streamResp.Response != nil {
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
+		if streamResp.Type == "error" || streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
+			if cyberPolicy := service.ParseUpstreamCyberPolicy(common.StringToByteSlice(data), http.StatusOK); cyberPolicy != nil {
+				requestplugin.RecordUpstreamCyberPolicy(c, info, http.StatusOK, cyberPolicy)
+				info.StreamStatus.MarkFailed(string(cyberPolicy.GetErrorCode()), "invalid_request_error", http.StatusOK)
+				upstreamFailed, streamErr = true, cyberPolicy
+				if streamResp.Response != nil {
+					failedUsage = streamResp.Response.Usage
+				}
+				stopStream(sr, streamErr)
+				return
+			}
+		}
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {
 			upstreamFailed = true
 			if streamResp.Response != nil {
@@ -309,6 +332,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	})
 
 	if streamErr != nil {
+		if service.IsUpstreamCyberPolicy(streamErr) {
+			return nil, streamErr
+		}
 		if !upstreamFailed || state.UsageText() == "" {
 			return nil, streamErr
 		}

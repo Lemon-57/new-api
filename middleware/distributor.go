@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -16,7 +17,9 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -31,7 +34,26 @@ type ModelRequest struct {
 	Group string `json:"group,omitempty"`
 }
 
-func Distribute() func(c *gin.Context) {
+func PrepareHTTPCyberAdmission() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		requestplugin.PrepareHTTPCyberAdmission(c)
+		c.Next()
+	}
+}
+
+func Distribute() gin.HandlerFunc {
+	return distribute("")
+}
+
+func DistributeRelay(format types.RelayFormat) gin.HandlerFunc {
+	return distribute(format)
+}
+
+func IsVideoRemixRoute(c *gin.Context) bool {
+	return c.Request.Method == http.MethodPost && c.FullPath() == "/v1/videos/:video_id/remix"
+}
+
+func distribute(relayFormat types.RelayFormat) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var channel *model.Channel
 		defer func() {
@@ -50,29 +72,26 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
-		_, pinned, _ := constraints.ResolvedPin()
-		if !pinned {
-			// Select a channel for the user
-			// check token model mapping
-			modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-			if modelLimitEnable {
-				s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-				if !ok {
-					// token model limit is empty, all models are not allowed
-					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenNoModelAccess))
-					return
-				}
-				var tokenModelLimit map[string]bool
-				tokenModelLimit, ok = s.(map[string]bool)
-				if !ok {
-					tokenModelLimit = map[string]bool{}
-				}
-				if !TokenModelLimitAllows(tokenModelLimit, modelRequest.Model) {
-					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorTokenModelForbidden, map[string]any{"Model": modelRequest.Model}))
-					return
-				}
+		pin, pinned, _ := constraints.ResolvedPin()
+		inheritsOrigin := IsVideoRemixRoute(c)
+		if !inheritsOrigin && (!pinned || shouldSelectChannel || modelRequest.Model != "") && !enforceTokenModelAccess(c, modelRequest.Model, "") {
+			return
+		}
+		if origins, ok := common.GetContextKeyType[[]*model.Task](c, constant.ContextKeyOriginTasks); pinned && ok && len(origins) > 0 {
+			preferredGroup := origins[0].Group
+			if slices.ContainsFunc(origins[1:], func(origin *model.Task) bool { return origin.Group != preferredGroup }) {
+				preferredGroup = ""
 			}
-
+			group := service.ResolveOriginTaskGroup(c, modelRequest.Model, preferredGroup, pin.ChannelId, pin.Source == taskdto.PinSourceToken)
+			if group == "" {
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied), types.ErrorCodeAccessDenied)
+				return
+			}
+			if common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == "auto" {
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+			}
+		}
+		if !pinned {
 			if shouldSelectChannel {
 				if modelRequest.Model == "" {
 					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
@@ -97,7 +116,7 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
-		if pinned || shouldSelectChannel {
+		if !inheritsOrigin && (pinned || shouldSelectChannel) {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists {
@@ -123,6 +142,30 @@ func Distribute() func(c *gin.Context) {
 				})
 			}
 			if selectErr != nil {
+				if format := cmp.Or(relayFormat, requestplugin.HTTPCyberAdmissionFormat(c)); format != "" {
+					common.SetContextKey(c, constant.ContextKeyOriginalModel, modelRequest.Model)
+					info := &relaycommon.RelayInfo{RelayFormat: format, OriginModelName: modelRequest.Model}
+					rejection := requestplugin.CheckUnroutedModeration(c, info)
+					if rejection == nil {
+						rejection = requestplugin.CheckHTTPCyberSession(c, false)
+					}
+					if rejection != nil {
+						service.RecordRequestPolicyTermination(c, rejection)
+						service.RecordRelayErrorLog(c, 0, rejection, info)
+						if format == types.RelayFormatTask {
+							c.Abort()
+							taskErr := requestplugin.TaskError(rejection)
+							if !RespondTaskPluginError(c, taskErr) {
+								c.JSON(taskErr.StatusCode, taskErr)
+							}
+						} else if body := requestplugin.ContentAuditErrorBody(format, rejection, c.GetString(common.RequestIdKey)); body != nil {
+							c.AbortWithStatusJSON(rejection.StatusCode, body)
+						} else {
+							abortWithOpenAiMessage(c, rejection.StatusCode, rejection.Error(), rejection.GetErrorCode())
+						}
+						return
+					}
+				}
 				if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}
@@ -428,7 +471,10 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	var modelRequest ModelRequest
 	shouldSelectChannel := true
 	var err error
-	if modelName := c.GetString("resolved_task_model"); modelName != "" {
+	if IsVideoRemixRoute(c) {
+		c.Set("relay_mode", relayconstant.RelayModeVideoSubmit)
+		shouldSelectChannel = false
+	} else if modelName := c.GetString("resolved_task_model"); modelName != "" {
 		modelRequest.Model = modelName
 	} else if strings.Contains(c.Request.URL.Path, "/mj/") {
 		relayMode := relayconstant.Path2RelayModeMidjourney(c.Request.URL.Path)
@@ -458,10 +504,6 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 			modelRequest.Model = midjourneyModel
 		}
 		c.Set("relay_mode", relayMode)
-	} else if strings.Contains(c.Request.URL.Path, "/v1/videos/") && strings.HasSuffix(c.Request.URL.Path, "/remix") {
-		relayMode := relayconstant.RelayModeVideoSubmit
-		c.Set("relay_mode", relayMode)
-		shouldSelectChannel = false
 	} else if strings.Contains(c.Request.URL.Path, "/v1/videos") {
 		//curl https://api.openai.com/v1/videos \
 		//  -H "Authorization: Bearer $OPENAI_API_KEY" \

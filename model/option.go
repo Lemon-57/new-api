@@ -202,8 +202,11 @@ func LoadOptionsFromDatabase() error {
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	requestPluginConfigMutex.Lock()
+	defer requestPluginConfigMutex.Unlock()
 	options, err := AllOption()
 	if err != nil {
+		logRequestPluginConfigReloadFailure("options_unavailable", nil)
 		return err
 	}
 	defer func() {
@@ -212,17 +215,28 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	requestPluginOptions := make([]*Option, 0, 8)
 	for _, option := range options {
+		if IsRequestPluginConfigOption(option.Key) {
+			requestPluginOptions = append(requestPluginOptions, option)
+			continue
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
 		}
-		err := updateOptionMap(option.Key, option.Value)
-		if err != nil {
+		if err := updateOptionMap(option.Key, option.Value); err != nil {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	snapshot, err := parseRequestPluginConfigSnapshot(requestPluginOptions)
+	if activationErr := applyRequestPluginConfigSnapshot(snapshot, err); activationErr != nil {
+		err = activationErr
+	}
+	if err != nil && requestPluginActiveRevision.Load().BlockingActivationDegraded {
+		return err
+	}
 	return nil
 }
 
@@ -237,6 +251,9 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if IsRequestPluginConfigOption(key) {
+		return common.NewMessage("Request plugin instances cannot be changed through the general settings API")
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}

@@ -96,6 +96,61 @@ func TestJSONModelRoutingUsesReadersForDiskBodies(t *testing.T) {
 	}
 }
 
+func TestTokenModelDeclarationsRespectScopeWithoutCopyingDiskBodies(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previous := common.GetDiskCacheConfig()
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	large := strings.Repeat("media-fixture", 32<<10)
+	for _, mode := range []struct {
+		name string
+		disk bool
+	}{{"memory", false}, {"file", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: mode.disk, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir()})
+			for _, fixture := range []struct {
+				name, body, original string
+				denied               bool
+			}{
+				{name: "escaped case variant after a large value", body: `{"model":"model-a","input":"` + large + `","\u004dodel":"model-b"}`, denied: true},
+				{name: "repeated known model declarations", body: `{"model":"model-a","model":"model-a"}`},
+				{name: "earlier session declaration cannot be hidden", body: `{"session":{"model":"model-b","instructions":"` + large + `"},"Session":{"model":"model-a"}}`, denied: true},
+				{name: "opaque session metadata is ignored", body: `{"session":"` + large + `"}`},
+				{name: "opaque session metadata cannot hide a later model", body: `{"Session":"` + large + `","session":{"model":"model-b"}}`, denied: true},
+				{name: "explicit model takes precedence over session fallback", body: `{"model":"model-a","session":{"model":"model-b"}}`},
+				{name: "nested content is not a model declaration", body: `{"input":[{"model":"model-b"}],"prompt":"` + large + `"}`},
+				{name: "a task can normalize its requested spelling", body: `{"model":"MODEL-A"}`, original: "MODEL-A"},
+				{name: "task spelling normalization cannot hide a different model", body: `{"model":"model-b","model":"MODEL-A"}`, original: "MODEL-A", denied: true},
+			} {
+				t.Run(fixture.name, func(t *testing.T) {
+					storage, err := common.CreateBodyStorage([]byte(fixture.body))
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, storage.Close()) })
+					require.Equal(t, mode.disk, storage.IsDisk())
+					response := httptest.NewRecorder()
+					console, _ := gin.CreateTestContext(response)
+					console.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fixture.body))
+					console.Request.Header.Set("Content-Type", "application/json")
+					common.SetContextKey(console, constant.ContextKeyTokenModelLimitEnabled, true)
+					common.SetContextKey(console, constant.ContextKeyTokenModelLimit, map[string]bool{"model-a": true})
+					if mode.disk {
+						console.Set(common.KeyBodyStorage, streamedBodyStorage{storage})
+					} else {
+						console.Set(common.KeyBodyStorage, storage)
+					}
+					assert.Equal(t, !fixture.denied, enforceTokenModelAccess(console, "model-a", fixture.original), response.Body.String())
+					if fixture.denied {
+						assert.Equal(t, http.StatusForbidden, response.Code)
+						assert.Contains(t, response.Body.String(), "model-b")
+					}
+					readback, err := io.ReadAll(console.Request.Body)
+					require.NoError(t, err)
+					assert.Equal(t, fixture.body, string(readback), "the access check must not consume or replace the relay body")
+				})
+			}
+		})
+	}
+}
+
 func TestChannelMatchesExpectedTaskPluginUsesGenericChannelSetting(t *testing.T) {
 	channel := &model.Channel{Type: constant.ChannelTypeTaskPlugin}
 	channel.SetSetting(dto.ChannelSettings{TaskPluginKey: "generic-alpha"})

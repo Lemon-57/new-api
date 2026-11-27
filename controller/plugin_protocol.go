@@ -1240,6 +1240,10 @@ func writeTaskPluginProtocolEvent(c *gin.Context, event dto.PluginResponsesStrea
 }
 
 func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError) {
+	if policyErr := requestplugin.TaskContentAuditError(taskErr); policyErr != nil {
+		c.JSON(policyErr.StatusCode, requestplugin.ContentAuditErrorBody(types.RelayFormatOpenAIResponses, policyErr, c.GetString(common.RequestIdKey)))
+		return
+	}
 	status := http.StatusInternalServerError
 	if taskErr != nil && taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
 		status = taskErr.StatusCode

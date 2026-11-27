@@ -99,8 +99,15 @@ func (c *runtimeCall) attachments(r *moejs.Realm) (moejs.Value, error) {
 		return moejs.Undefined(), fmt.Errorf("utils.attachments is available in request processing hooks only")
 	}
 	var items []moejs.Value
+	var prepared *moderationPreparedInput
+	if request := c.transform.moderationRequest; request != nil {
+		prepared = request.moderationPrepared
+	}
 	if source := c.mediaSource(); source != nil {
 		for _, attachment := range source.Attachments() {
+			if prepared != nil && !prepared.selectsAttachment(attachment.Path) {
+				continue
+			}
 			members := make([]jsMember, 0, 7)
 			if attachment.Ref != "" {
 				members = append(members, jsMember{"ref", moejs.String(attachment.Ref)})

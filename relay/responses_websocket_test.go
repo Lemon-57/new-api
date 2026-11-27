@@ -136,7 +136,7 @@ func TestCheckResponsesWSModelAccessMatchesHTTPTokenLimits(t *testing.T) {
 			c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 			common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
 			common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{"gpt-5.1": true})
-			apiErr := checkResponsesWSModelAccess(c, tc.model)
+			apiErr := checkResponsesWSModelAccess(c, tc.model, nil)
 			if tc.status == 0 {
 				assert.Nil(t, apiErr)
 				return
@@ -771,5 +771,25 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 			assert.Equal(t, tc.ambiguous, ambiguous)
 			assert.Equal(t, tc.controlError, controlError)
 		})
+	}
+}
+
+func TestResponsesWSPromptGuardErrorsReportTheReasonAndCloseStatus(t *testing.T) {
+	for _, fixture := range []struct {
+		code   string
+		status int
+		close  int
+	}{
+		{service.PromptGuardBlocked, http.StatusForbidden, 4403},
+		{service.PromptGuardUnavailable, http.StatusServiceUnavailable, websocket.CloseTryAgainLater},
+		{service.PromptGuardInvalid, http.StatusServiceUnavailable, websocket.CloseTryAgainLater},
+	} {
+		apiErr := types.NewLocalContentAuditError(types.ErrorCode(fixture.code), "Fixture guard verdict", fixture.status)
+		payload, err := buildResponsesWSErrorPayload("client-event", "client-stream", apiErr)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type":"error","event_id":"evt_prompt_guard_rejected","error":{"type":"invalid_request_error","code":"`+fixture.code+`","message":"Fixture guard verdict"}}`, string(payload))
+		code, reason := responsesWSContentAuditClose(apiErr)
+		assert.Equal(t, fixture.close, code)
+		assert.Equal(t, fixture.code, reason)
 	}
 }

@@ -44,6 +44,30 @@ function securityProofConfig(proofToken?: string): AxiosRequestConfig {
   }
 }
 
+export async function getUserModerationSuspension(
+  id: number,
+  signal?: AbortSignal
+): Promise<{ audit_id: number } | null> {
+  const response = await api.get<ApiResponse<{ audit_id: number } | null>>(
+    `/api/request_plugin/moderation/users/${id}/suspension`,
+    { disableDuplicate: true, signal }
+  )
+  return requireServerSuccess(response.data).data ?? null
+}
+
+export async function releaseUserModerationSuspension(
+  id: number,
+  auditId: number,
+  proof: string
+): Promise<void> {
+  const response = await api.post<ApiResponse>(
+    `/api/request_plugin/moderation/users/${id}/unban`,
+    { audit_id: auditId },
+    securityProofConfig(proof)
+  )
+  requireServerSuccess(response.data)
+}
+
 // ============================================================================
 // User Management APIs
 // ============================================================================
@@ -70,7 +94,8 @@ export async function getUsers(
  * Search users by keyword or group
  */
 export async function searchUsers(
-  params: SearchUsersParams
+  params: SearchUsersParams,
+  signal?: AbortSignal
 ): Promise<GetUsersResponse> {
   const {
     keyword = '',
@@ -91,7 +116,8 @@ export async function searchUsers(
   queryParams.set('page_size', String(page_size))
   if (sort_by) queryParams.set('sort_by', sort_by)
   if (sort_order) queryParams.set('sort_order', sort_order)
-  const res = await api.get(`/api/user/search?${queryParams.toString()}`)
+  const url = `/api/user/search?${queryParams.toString()}`
+  const res = signal ? await api.get(url, { signal }) : await api.get(url)
   return res.data
 }
 

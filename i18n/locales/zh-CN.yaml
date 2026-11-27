@@ -98,7 +98,28 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
-moderation.hit_subject: "内容审核提醒"
-moderation.hit_body: "你的账户有一条请求命中了内容规则。如认为存在误判，请联系站点管理员并提供请求 ID {{.RequestID}}。"
-moderation.ban_subject: "账户因内容审核被暂停"
-moderation.ban_body: "你的账户因多次命中内容规则而被暂停。如需复核，请联系站点管理员并提供请求 ID {{.RequestID}}。"
+moderation.hit_subject: "{{if .SiteName}}[{{.SiteName}}] {{end}}内容审核提醒"
+moderation.hit_body: |-
+  {{if .RecipientName}}{{.RecipientName}}，你好：
+  {{end}}你的账户有一条请求命中了内容规则。
+  {{if .TriggeredAt}}触发时间：{{.TriggeredAt}}
+  {{end}}所属分组：{{.GroupName}}
+  {{if .MatchedCategories}}命中类别：{{.MatchedCategories}}。
+  {{end}}{{if .HasScore}}最高分：{{.HighestCategory}}（{{.HighestScore}}）。
+  {{end}}{{if .HasViolationCount}}当前窗口内违规次数：{{.ViolationCount}}{{if .HasThreshold}} / {{.BanThreshold}}（配置阈值）{{end}}。
+  {{end}}如认为存在误判，请联系站点管理员并提供请求 ID {{.RequestID}}。
+moderation.ban_subject: "{{if .SiteName}}[{{.SiteName}}] {{end}}账户因内容审核被暂停"
+moderation.ban_body: |-
+  {{if .RecipientName}}{{.RecipientName}}，你好：
+  {{end}}你的账户因多次命中内容规则而被暂停。
+  {{if .TriggeredAt}}触发时间：{{.TriggeredAt}}
+  {{end}}所属分组：{{.GroupName}}
+  {{if .MatchedCategories}}命中类别：{{.MatchedCategories}}。
+  {{end}}{{if .HasScore}}最高分：{{.HighestCategory}}（{{.HighestScore}}）。
+  {{end}}{{if .HasViolationCount}}当前窗口内违规次数：{{.ViolationCount}}{{if .HasThreshold}} / {{.BanThreshold}}（配置阈值）{{end}}。
+  {{end}}如需复核，请联系站点管理员并提供请求 ID {{.RequestID}}。
+moderation.cyber_subject: "上游网络安全策略拦截提醒"
+moderation.cyber_body: "上游模型根据网络安全策略拒绝了一条请求。\n模型：{{.Model}}\n分组：{{.GroupName}}\n时间：{{.TriggeredAt}}\n{{if .UpstreamMessage}}上游说明：{{.UpstreamMessage}}\n{{end}}如认为存在误判，请联系站点管理员并提供请求 ID {{.RequestID}}。"
+moderation.cyber_session_blocked: "该会话已被网络安全策略屏蔽，请开启新会话"
+moderation.prompt_guard_blocked: "提示词安全审计拒绝了该请求，请调整输入后重试"
+moderation.prompt_guard_unavailable: "提示词安全审计暂时不可用，请稍后重试"

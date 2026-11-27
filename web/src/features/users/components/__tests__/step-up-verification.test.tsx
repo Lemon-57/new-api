@@ -24,6 +24,8 @@ import { useEffect } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { User } from '../../types'
 import { DataTableRowActions } from '../data-table-row-actions'
@@ -42,7 +44,15 @@ const target: User = {
   group: 'default',
 }
 
-function mockVerification(scope: string, proofToken: string) {
+const originalAuth = useAuthStore.getState().auth
+const suspensionPath = '/api/request_plugin/moderation/users/2'
+const suspendedTarget = { ...target, status: 2 }
+
+function mockVerification(
+  scope: string,
+  proofToken: string,
+  loadSuspension?: () => { audit_id: number } | null
+) {
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/verify/methods') {
       return {
@@ -56,6 +66,9 @@ function mockVerification(scope: string, proofToken: string) {
           },
         },
       }
+    }
+    if (url === `${suspensionPath}/suspension` && loadSuspension) {
+      return { data: { success: true, data: loadSuspension() } }
     }
     return { data: { success: true, data: [] } }
   })
@@ -104,6 +117,7 @@ async function completeTwoFactorVerification() {
 
 afterEach(() => {
   cleanup()
+  useAuthStore.setState({ auth: originalAuth })
   vi.restoreAllMocks()
 })
 
@@ -197,4 +211,148 @@ it('disabling a user from the row menu binds the proof to the user and action', 
     }),
     expect.anything()
   )
+})
+
+function renderSuspendedUser(
+  operatorRole: typeof ROLE.SUPER_ADMIN | typeof ROLE.ADMIN
+) {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'operator', role: operatorRole },
+    },
+  })
+  renderInProvider(
+    <DataTableRowActions row={{ original: suspendedTarget } as Row<User>} />
+  )
+}
+
+it('releases a moderation suspension directly from the user with a bound proof', async () => {
+  const proof = mockVerification(
+    'moderation.suspension.release',
+    'release-proof',
+    () => ({ audit_id: 42 })
+  )
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    if (url === `${suspensionPath}/unban`) return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  renderSuspendedUser(ROLE.SUPER_ADMIN)
+
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  await userEvent.click(
+    await screen.findByRole('menuitem', {
+      name: 'Release moderation suspension',
+    })
+  )
+  const confirm = await screen.findByRole('button', {
+    name: 'Release suspension',
+  })
+  await waitFor(() => expect(confirm).toBeEnabled())
+  expect(post).not.toHaveBeenCalled()
+  await userEvent.click(confirm)
+  await completeTwoFactorVerification()
+
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      `${suspensionPath}/unban`,
+      { audit_id: 42 },
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'release-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/verify',
+    expect.objectContaining({
+      scope: 'moderation.suspension.release',
+      context: { user_id: 2, audit_id: 42 },
+    }),
+    expect.anything()
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+})
+
+it('does not offer confirmation for a manually disabled user', async () => {
+  mockVerification('moderation.suspension.release', 'unused', () => null)
+  const post = vi.spyOn(api, 'post')
+  renderSuspendedUser(ROLE.SUPER_ADMIN)
+
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  await userEvent.click(
+    await screen.findByRole('menuitem', {
+      name: 'Release moderation suspension',
+    })
+  )
+  expect(
+    await screen.findByText('No active moderation suspension')
+  ).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: 'Release suspension' })
+  ).toBeDisabled()
+  expect(post).not.toHaveBeenCalled()
+})
+
+it('does not expose moderation recovery to an ordinary administrator', async () => {
+  const get = vi.spyOn(api, 'get')
+  renderSuspendedUser(ROLE.ADMIN)
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  expect(await screen.findByRole('menuitem', { name: 'Enable' })).toBeVisible()
+  expect(
+    screen.queryByRole('menuitem', { name: 'Release moderation suspension' })
+  ).not.toBeInTheDocument()
+  expect(get).not.toHaveBeenCalledWith(
+    `${suspensionPath}/suspension`,
+    expect.anything()
+  )
+})
+
+it('refreshes a stale suspension without replaying the release', async () => {
+  let active = true
+  const proof = mockVerification(
+    'moderation.suspension.release',
+    'stale-proof',
+    () => (active ? { audit_id: 42 } : null)
+  )
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    if (url === `${suspensionPath}/unban`) {
+      active = false
+      throw Object.assign(new Error('The moderation suspension changed'), {
+        response: {
+          status: 409,
+          data: { message: 'The moderation suspension changed' },
+        },
+      })
+    }
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  renderSuspendedUser(ROLE.SUPER_ADMIN)
+
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  await userEvent.click(
+    await screen.findByRole('menuitem', {
+      name: 'Release moderation suspension',
+    })
+  )
+  const confirm = await screen.findByRole('button', {
+    name: 'Release suspension',
+  })
+  await waitFor(() => expect(confirm).toBeEnabled())
+  await userEvent.click(confirm)
+  await completeTwoFactorVerification()
+
+  expect(
+    await screen.findByText('No active moderation suspension')
+  ).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: 'Release suspension' })
+  ).toBeDisabled()
+  expect(
+    post.mock.calls.filter(([url]) => url === `${suspensionPath}/unban`)
+  ).toHaveLength(1)
 })

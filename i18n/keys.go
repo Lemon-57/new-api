@@ -123,4 +123,9 @@ const (
 	MsgModerationHitBody                    = "moderation.hit_body"
 	MsgModerationBanSubject                 = "moderation.ban_subject"
 	MsgModerationBanBody                    = "moderation.ban_body"
+	MsgModerationCyberSubject               = "moderation.cyber_subject"
+	MsgModerationCyberBody                  = "moderation.cyber_body"
+	MsgModerationCyberSessionBlocked        = "moderation.cyber_session_blocked"
+	MsgPromptGuardBlocked                   = "moderation.prompt_guard_blocked"
+	MsgPromptGuardUnavailable               = "moderation.prompt_guard_unavailable"
 )

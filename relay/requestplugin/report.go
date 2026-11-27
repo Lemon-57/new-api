@@ -109,7 +109,7 @@ func (p *Plan) capture(c *gin.Context, group, model string, bound []string) {
 	if !p.reports || p.response != nil || len(p.scope(jsplugin.ReportHook, group, model, bound)) == 0 {
 		return
 	}
-	if p.socket {
+	if p.socketStage != "" {
 		p.response = &responseCapture{socket: true}
 		return
 	}

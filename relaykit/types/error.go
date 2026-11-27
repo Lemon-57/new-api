@@ -43,6 +43,7 @@ const (
 	ErrorCodeRequestRejected        ErrorCode = "request_rejected"
 	ErrorCodeRequestPluginFailed    ErrorCode = "request_plugin_failed"
 	ErrorCodeResponseRejected       ErrorCode = "response_rejected"
+	ErrorCodeContentPolicyViolation ErrorCode = "content_policy_violation"
 	ErrorCodeViolationFeeGrokCSAM   ErrorCode = "violation_fee.grok.csam"
 
 	// new api error
@@ -91,14 +92,29 @@ const (
 )
 
 type NewAPIError struct {
-	Err            error
-	RelayError     any
-	skipRetry      bool
-	recordErrorLog *bool
-	errorType      ErrorType
-	errorCode      ErrorCode
-	StatusCode     int
-	Metadata       json.RawMessage
+	Err               error
+	RelayError        any
+	skipRetry         bool
+	recordErrorLog    *bool
+	errorType         ErrorType
+	errorCode         ErrorCode
+	localContentAudit bool
+	StatusCode        int
+	Metadata          json.RawMessage
+}
+
+func (err *NewAPIError) IsLocalContentAudit() bool {
+	return err != nil && err.localContentAudit
+}
+
+func (err *NewAPIError) contentAuditType() string {
+	if err.errorCode == ErrorCodeContentPolicyViolation {
+		return string(ErrorCodeContentPolicyViolation)
+	}
+	if err.StatusCode == http.StatusForbidden {
+		return "permission_error"
+	}
+	return "api_error"
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -186,12 +202,14 @@ func (e *NewAPIError) SetMessage(message string) {
 // channel that produced the error, or none when no channel did.
 func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 	var result OpenAIError
-	switch e.errorType {
-	case ErrorTypeOpenAIError:
+	switch {
+	case e.IsLocalContentAudit():
+		result = OpenAIError{Message: e.Error(), Type: e.contentAuditType(), Code: string(e.errorCode)}
+	case e.errorType == ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
 			result = openAIError
 		}
-	case ErrorTypeClaudeError:
+	case e.errorType == ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
 			result = OpenAIError{
 				Message: e.Error(),
@@ -220,15 +238,17 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 // ToClaudeError masks the upstream addresses like ToOpenAIError.
 func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 	var result ClaudeError
-	switch e.errorType {
-	case ErrorTypeOpenAIError:
+	switch {
+	case e.IsLocalContentAudit():
+		result = ClaudeError{Message: e.Error(), Type: e.contentAuditType()}
+	case e.errorType == ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
 			result = ClaudeError{
 				Message: e.Error(),
 				Type:    fmt.Sprintf("%v", openAIError.Code),
 			}
 		}
-	case ErrorTypeClaudeError:
+	case e.errorType == ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
 			result = claudeError
 		}
@@ -248,6 +268,14 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 }
 
 type NewAPIErrorOptions func(*NewAPIError)
+
+func NewLocalContentAuditError(code ErrorCode, message string, status int) *NewAPIError {
+	if status < http.StatusBadRequest || status > 599 {
+		status = http.StatusForbidden
+	}
+	return &NewAPIError{Err: errors.New(message), errorType: ErrorTypeNewAPIError, errorCode: code,
+		StatusCode: status, skipRetry: true, localContentAudit: true}
+}
 
 func NewError(err error, errorCode ErrorCode, ops ...NewAPIErrorOptions) *NewAPIError {
 	var newErr *NewAPIError

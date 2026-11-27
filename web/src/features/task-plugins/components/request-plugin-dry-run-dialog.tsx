@@ -110,7 +110,8 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
   const [inputError, setInputError] = useState('')
   const [sentBody, setSentBody] = useState('')
   const mutation = useMutation({
-    mutationFn: dryRunRequestPlugins,
+    mutationFn: (request: Parameters<typeof dryRunRequestPlugins>[0]) =>
+      dryRunRequestPlugins(request),
     meta: { errorToast: false },
   })
   const result = mutation.data

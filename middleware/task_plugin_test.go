@@ -22,7 +22,9 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	builtinplugins "github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -1634,6 +1636,19 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
 	assert.JSONEq(t, `{"code":"invalid_request","message":"model is required","requestId":"native-error-req"}`, recorder.Body.String())
+
+	t.Run("System One matches the native moderation error contract", func(t *testing.T) {
+		for _, path := range []string{"/v1/systemone", "/typesafe/v1/systemone", "/v1/tasks/typesafe"} {
+			recorded := httptest.NewRecorder()
+			console, _ := gin.CreateTestContext(recorded)
+			console.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			console.Set(jsplugin.ContextKeyPinnedRoute, jsplugin.PinnedRoute{Plugin: &jsplugin.LoadedPlugin{Meta: jsplugin.Meta{Key: "typesafe"}}})
+			policyErr := requestplugin.TaskError(types.NewLocalContentAuditError(types.ErrorCodeContentPolicyViolation, "Adjust the sample", http.StatusTooManyRequests))
+			require.True(t, RespondTaskPluginError(console, policyErr), path)
+			assert.Equal(t, http.StatusTooManyRequests, recorded.Code, path)
+			assert.JSONEq(t, `{"type":"error","error":{"type":"content_policy_violation","message":"Adjust the sample"}}`, recorded.Body.String(), path)
+		}
+	})
 }
 
 func TestPrepareTaskPluginRouteRejectsNonObjectResultWithFixedMessage(t *testing.T) {

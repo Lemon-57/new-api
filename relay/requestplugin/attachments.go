@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"hash/maphash"
 	"image"
 	"io"
+	"net/http"
 	"path"
 	"slices"
 	"strconv"
@@ -272,10 +274,13 @@ func readDocument(ctx context.Context, item mediaItem, format string, maxChars i
 // reads and the multipart files of a form body, and what the call did with
 // them, for its record entry.
 type callMedia struct {
-	request *requestMedia
-	view    []byte
-	media   []inlineMedia
-	form    *formBody
+	request          *requestMedia
+	view             []byte
+	media            []inlineMedia
+	form             *formBody
+	retained         []mediaItem
+	moderationInput  bool
+	moderationFormat string
 	// files are the contents of the form's files, read on first use.
 	files    [][]byte
 	filesErr error
@@ -327,6 +332,12 @@ func (m *callMedia) item(ref string) (mediaItem, bool) {
 	if !ok {
 		return mediaItem{}, false
 	}
+	if m.retained != nil {
+		if index >= len(m.retained) {
+			return mediaItem{}, false
+		}
+		return m.retained[index], true
+	}
 	if index < len(m.media) {
 		item := &m.media[index]
 		return mediaItem{mime: item.mime, filename: item.filename, inline: item}, true
@@ -339,11 +350,17 @@ func (m *callMedia) item(ref string) (mediaItem, bool) {
 		return mediaItem{}, false
 	}
 	file := m.form.files[index]
+	data := m.files[index]
 	mime := file.mime
+	if mime == "" && m.moderationFormat == "openai_image" && moderationImageRole(file.name) != moderationUnknownImageRole {
+		if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") {
+			mime = detected
+		}
+	}
 	if mime == "" || mime == "application/octet-stream" {
 		mime = typeByExtension(file.filename)
 	}
-	return mediaItem{mime: mime, filename: file.filename, raw: m.files[index]}, true
+	return mediaItem{mime: mime, filename: file.filename, raw: data}, true
 }
 
 func typeByExtension(filename string) string {
@@ -382,8 +399,30 @@ func (m *callMedia) Attachments() []jsplugin.Attachment {
 		return m.attachments
 	}
 	m.listed = true
-	if bytes.Contains(m.view, []byte("[media:")) || bytes.Contains(m.view, []byte("file")) || bytes.Contains(m.view, []byte("image")) || bytes.Contains(m.view, []byte("source")) {
-		m.walkAttachments(gjson.ParseBytes(m.view), "", "", "")
+	fields := jsplugin.ModerationDialogueFields(m.moderationFormat)
+	if bytes.Contains(m.view, []byte("[media:")) || bytes.Contains(m.view, []byte("file")) || bytes.Contains(m.view, []byte("image")) ||
+		bytes.Contains(m.view, []byte("source")) || (m.moderationInput && bytes.Contains(m.view, []byte(`\u00`))) ||
+		(len(fields) > 0 && bytes.Contains(m.view, []byte(`"type"`))) ||
+		(m.moderationFormat == "openai_image" && (bytes.Contains(m.view, []byte(`"mask"`)) || bytes.Contains(m.view, []byte(`"markup"`)))) {
+		root := gjson.ParseBytes(m.view)
+		switch {
+		case m.moderationFormat == "openai_image" && root.IsObject():
+			newMediaObject(root, true).ForEach(func(name, value gjson.Result) bool {
+				switch name.Str {
+				case "image", "images":
+					m.walkAttachments(value, "/"+name.Str, name.Str, "", false)
+				case "mask", "markup":
+					if !value.IsArray() {
+						m.walkAttachments(value, "/"+name.Str, name.Str, "", false)
+					}
+				}
+				return true
+			})
+		case len(fields) > 0:
+			m.walkDialogueAttachments(root, fields)
+		default:
+			m.walkAttachments(root, "", "", "", false)
+		}
 	}
 	if m.form != nil {
 		for index, file := range m.form.files {
@@ -393,28 +432,181 @@ func (m *callMedia) Attachments() []jsplugin.Attachment {
 			}
 		}
 	}
+	if m.moderationFormat == "openai_image" {
+		slices.SortStableFunc(m.attachments, func(left, right jsplugin.Attachment) int {
+			return cmp.Compare(moderationImageRole(left.Path), moderationImageRole(right.Path))
+		})
+	}
 	return m.attachments
+}
+
+func (media *callMedia) walkDialogueAttachments(root gjson.Result, fields []string) {
+	if !root.IsObject() {
+		return
+	}
+	envelope := newMediaObject(root, true)
+	for _, field := range fields {
+		value := envelope.Get(field)
+		pointer := "/" + field
+		switch field {
+		case "messages":
+			if value.IsArray() {
+				value.ForEach(func(index, turn gjson.Result) bool {
+					if turn.IsObject() {
+						content := newMediaObject(turn, true).Get("content")
+						media.walkAttachments(content, pointer+"/"+strconv.Itoa(int(index.Num))+"/content", "content", "", true)
+					}
+					return true
+				})
+			}
+		case "input", "contents":
+			media.walkAttachments(value, pointer, field, "", field == "input")
+		}
+	}
+}
+
+func dialogueAttachmentMember(key, member, blockType string, value gjson.Result) bool {
+	switch key {
+	case "image_url":
+		return member == "url" && value.Type == gjson.String
+	case "file":
+		return member == "file_data" && value.Type == gjson.String
+	case "source":
+		return member == "data" && value.Type == gjson.String && (blockType == "base64" || blockType == "")
+	case "input_audio":
+		return member == "data" && value.Type == gjson.String
+	}
+	switch member {
+	case "image_url", "source", "file", "input_audio":
+		return value.IsObject() || (member == "image_url" && value.Type == gjson.String)
+	case "file_data", "data":
+		return value.Type == gjson.String
+	case "content":
+		switch blockType {
+		case "", "text", "input_text", "message":
+			return true
+		}
+	}
+	return false
+}
+
+const moderationUnknownImageRole = 3
+
+func moderationImagePosition(pointer string) bool {
+	segments, found := strings.CutPrefix(pointer, "/")
+	if !found {
+		return false
+	}
+	field, element, array := strings.Cut(segments, "/")
+	switch field {
+	case "mask", "markup":
+		return !array
+	case "image", "images":
+		if !array {
+			return true
+		}
+		index, err := strconv.Atoi(element)
+		return err == nil && index >= 0 && strconv.Itoa(index) == element
+	default:
+		return false
+	}
+}
+
+func moderationImageRole(path string) int {
+	field, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	switch field {
+	case "image", "images":
+		return 0
+	case "mask":
+		return 1
+	case "markup":
+		return 2
+	default:
+		if strings.HasPrefix(field, "image[") {
+			return 0
+		}
+		return moderationUnknownImageRole
+	}
+}
+
+func (m *callMedia) walkModerationImagePart(object mediaObject, pointer string) {
+	before := len(m.attachments)
+	for _, field := range []string{"image_url", "url", "source", "data", "base64"} {
+		member := object.Get(field)
+		suffix := "/" + field
+		if field == "image_url" && member.IsObject() {
+			member = newMediaObject(member, true).Get("url")
+			suffix += "/url"
+		} else if field == "source" {
+			if !member.IsObject() {
+				continue
+			}
+			source := newMediaObject(member, true)
+			switch strings.ToLower(strings.TrimSpace(source.Get("type").Str)) {
+			case "url":
+				member, suffix = source.Get("url"), "/source/url"
+			case "", "base64":
+				member, suffix = source.Get("data"), "/source/data"
+			case "file":
+				m.addReference("image", "", "", "", pointer+"/source/file_id")
+				continue
+			default:
+				continue
+			}
+		}
+		if member.Type == gjson.String {
+			m.walkAttachments(member, pointer+suffix, "", "image", true)
+		}
+	}
+	if object.Get("file_id").Str != "" {
+		m.addReference("image", "", "", "", pointer+"/file_id")
+	}
+	if len(m.attachments) == before {
+		m.addReference("image", "", "", "", pointer)
+	}
+}
+
+func (m *callMedia) inlineAttachmentAt(ref, pointer string) (jsplugin.Attachment, bool) {
+	index, ok := parseMediaRef(ref)
+	if !ok || index >= len(m.media) || (m.moderationInput && m.media[index].path != pointer) {
+		return jsplugin.Attachment{}, false
+	}
+	item := m.media[index]
+	return jsplugin.Attachment{Ref: ref, Kind: mediaKind(item.mime, item.filename), Mime: item.mime, Size: item.size(),
+		Filename: item.filename, Path: pointer, Rewritable: rewritable(item)}, true
 }
 
 // walkAttachments adds the attachments in value, at pointer: the "[media:N]"
 // strings of the view and the shapes that name a file by id or URL. key is
 // the member value is, parentType the type member of the object around it.
-func (m *callMedia) walkAttachments(value gjson.Result, pointer, key, parentType string) {
+func (m *callMedia) walkAttachments(value gjson.Result, pointer, key, parentType string, dialogueContent bool) {
+	imagePosition := m.moderationFormat == "openai_image" && moderationImagePosition(pointer)
 	switch {
 	case value.IsObject():
-		blockType := value.Get("type").Str
+		object := newMediaObject(value, m.moderationInput)
+		blockType := object.Get("type").Str
+		if m.moderationInput {
+			blockType = strings.ToLower(strings.TrimSpace(blockType))
+			if m.moderationFormat == "claude" && (blockType == "tool_result" || strings.HasSuffix(blockType, "_tool_result")) {
+				return
+			}
+			if imagePosition || (dialogueContent && object.declaresDialogueImage(blockType)) {
+				m.walkModerationImagePart(object, pointer)
+				return
+			}
+		}
 		switch {
-		case key == "file" && value.Get("file_id").Type == gjson.String:
+		case key == "file" && object.Get("file_id").Type == gjson.String:
 			// A chat file part: {type: "file", file: {file_id, filename}}.
-			m.addReference("document", "", "", value.Get("filename").Str, pointer+"/file_id")
-		case (blockType == "input_file" || blockType == "input_image") && value.Get("file_id").Type == gjson.String:
+			m.addReference("document", "", "", object.Get("filename").Str, pointer+"/file_id")
+		case (blockType == "input_file" || blockType == "input_image") && object.Get("file_id").Type == gjson.String:
 			kind := "document"
 			if blockType == "input_image" {
 				kind = "image"
 			}
-			m.addReference(kind, "", "", value.Get("filename").Str, pointer+"/file_id")
-		case blockType == "input_file" && value.Get("file_url").Type == gjson.String:
-			m.addReference("document", "", value.Get("file_url").Str, value.Get("filename").Str, pointer+"/file_url")
+			m.addReference(kind, "", "", object.Get("filename").Str, pointer+"/file_id")
+		case blockType == "input_file" && object.Get("file_url").Type == gjson.String:
+			m.addReference("document", "", object.Get("file_url").Str, object.Get("filename").Str, pointer+"/file_url")
 		case key == "source" && (blockType == "url" || blockType == "file"):
 			// A Claude image or document source by URL or file id.
 			kind := "document"
@@ -422,54 +614,81 @@ func (m *callMedia) walkAttachments(value gjson.Result, pointer, key, parentType
 				kind = "image"
 			}
 			if blockType == "url" {
-				m.addReference(kind, "", value.Get("url").Str, "", pointer+"/url")
+				m.addReference(kind, "", object.Get("url").Str, "", pointer+"/url")
 			} else {
 				m.addReference(kind, "", "", "", pointer+"/file_id")
 			}
-		case key == "fileData" || (key == "file_data" && value.Get("file_uri").Type == gjson.String):
+		case key == "fileData" || (key == "file_data" && object.Get("file_uri").Type == gjson.String):
 			// A Gemini file part.
-			mime := value.Get("mimeType").Str
+			mime := object.Get("mimeType").Str
 			if mime == "" {
-				mime = value.Get("mime_type").Str
+				mime = object.Get("mime_type").Str
 			}
-			uri := value.Get("fileUri").Str
-			if uri == "" {
-				uri = value.Get("file_uri").Str
+			if m.moderationInput {
+				mime = strings.TrimSpace(mime)
 			}
-			m.addReference(mediaKind(mime, ""), mime, uri, "", pointer)
-		case key == "image_url" && value.Get("url").Type == gjson.String:
-			m.remoteImage(value.Get("url").Str, pointer+"/url")
+			uriField := "fileUri"
+			if object.Get(uriField).Str == "" {
+				uriField = "file_uri"
+			}
+			uri, kind := object.Get(uriField).Str, mediaKind(mime, "")
+			if m.moderationFormat == "gemini" || m.moderationFormat == "openai_alpha_search" {
+				if attachment, ok := m.inlineAttachmentAt(uri, pointer+"/"+uriField); ok && (kind == "image" || (mime == "" && attachment.Kind == "image")) {
+					if attachment.Kind == "image" && attachment.Size > 0 {
+						attachment.Path = pointer
+						m.attachments = append(m.attachments, attachment)
+					} else {
+						m.addReference("image", mime, "", "", pointer)
+					}
+					return
+				}
+			}
+			m.addReference(kind, mime, uri, "", pointer)
+		case !m.moderationInput && key == "image_url" && object.Get("url").Type == gjson.String:
+			m.remoteImage(object.Get("url").Str, pointer+"/url")
 		}
-		value.ForEach(func(name, member gjson.Result) bool {
-			m.walkAttachments(member, pointer+"/"+escapePointer(name.String()), name.String(), blockType)
+		object.ForEach(func(name, member gjson.Result) bool {
+			if !dialogueContent || dialogueAttachmentMember(key, name.Str, blockType, member) {
+				m.walkAttachments(member, pointer+"/"+escapePointer(name.Str), name.Str, blockType, dialogueContent)
+			}
 			return true
 		})
 	case value.IsArray():
 		index := 0
 		value.ForEach(func(_, item gjson.Result) bool {
-			m.walkAttachments(item, pointer+"/"+strconv.Itoa(index), "", parentType)
+			m.walkAttachments(item, pointer+"/"+strconv.Itoa(index), "", parentType, dialogueContent)
 			index++
 			return true
 		})
 	case value.Type == gjson.String:
-		if index, ok := parseMediaRef(value.Str); ok && index < len(m.media) {
-			item := m.media[index]
-			m.attachments = append(m.attachments, jsplugin.Attachment{Ref: value.Str, Kind: mediaKind(item.mime, item.filename), Mime: item.mime,
-				Size: item.size(), Filename: item.filename, Path: pointer, Rewritable: rewritable(item)})
-		} else if key == "image_url" {
-			// A Responses input_image: {type: "input_image", image_url}.
+		declaredImage := imagePosition || (dialogueContent && moderationImagePart(parentType))
+		if attachment, ok := m.inlineAttachmentAt(value.Str, pointer); ok {
+			if declaredImage && (attachment.Kind != "image" || attachment.Size <= 0) {
+				m.addReference("image", "", "", "", pointer)
+				return
+			}
+			m.attachments = append(m.attachments, attachment)
+		} else if declaredImage || key == "image_url" || imagePosition || (m.moderationInput && key == "url" && strings.HasSuffix(pointer, "/image_url/url")) {
 			m.remoteImage(value.Str, pointer)
 		}
 	}
 }
 
 func (m *callMedia) remoteImage(url, pointer string) {
+	if m.moderationInput {
+		url = strings.TrimSpace(url)
+	}
 	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
 		m.addReference("image", "", url, "", pointer)
+	} else if m.moderationInput && url != "" {
+		m.addReference("image", "", "", "", pointer)
 	}
 }
 
 func (m *callMedia) addReference(kind, mime, url, filename, pointer string) {
+	if m.moderationInput && kind == "image" {
+		url = strings.TrimSpace(url)
+	}
 	m.attachments = append(m.attachments, jsplugin.Attachment{Kind: kind, Mime: mime, URL: url, Filename: filename, Path: pointer})
 }
 
@@ -625,6 +844,18 @@ func (m *callMedia) record() ([]relaycommon.RequestPluginAttachment, int) {
 // the call replaced by its data URL, streamed from the request. A string
 // that equals the URL of a listed file marks that file as sent.
 func (m *callMedia) FetchBody(body string) (io.Reader, int64, error) {
+	return m.fetchBody(body, -1)
+}
+
+func (m *callMedia) FetchModerationBody(body string) (io.Reader, int64, error) {
+	image := gjson.Get(body, `input.#(type="image_url").image_url.url`)
+	if image.Type != gjson.String || image.Index <= 0 {
+		return nil, 0, nil
+	}
+	return m.fetchBody(body, image.Index)
+}
+
+func (m *callMedia) fetchBody(body string, onlyOffset int) (io.Reader, int64, error) {
 	hasRefs := strings.Contains(body, `"[media:`)
 	urls := map[string]string{}
 	if m.listed {
@@ -645,10 +876,13 @@ func (m *callMedia) FetchBody(body string) (io.Reader, int64, error) {
 	total := 0
 	var failure error
 	forEachJSONString(body, func(start, end int, isKey bool) {
-		if isKey || failure != nil {
+		if isKey || failure != nil || (onlyOffset >= 0 && start != onlyOffset) {
 			return
 		}
 		raw := body[start+1 : end-1]
+		if onlyOffset >= 0 && strings.Contains(raw, `\`) {
+			raw = gjson.Parse(body[start:end]).Str
+		}
 		if key, ok := urls[raw]; ok {
 			m.mark(key, attachmentChecked, "")
 			return
@@ -695,7 +929,15 @@ func (m *callMedia) FetchBody(body string) (io.Reader, int64, error) {
 
 // dataURL streams item as a JSON string holding its data URL.
 func dataURL(item mediaItem) (io.Reader, int64, error) {
-	header := `"data:` + safeMime(item.mime) + `;base64,`
+	text, length, err := dataURLText(item)
+	if err != nil {
+		return nil, 0, err
+	}
+	return io.MultiReader(strings.NewReader(`"`), text, strings.NewReader(`"`)), length + 2, nil
+}
+
+func dataURLText(item mediaItem) (io.Reader, int64, error) {
+	header := "data:" + safeMime(item.mime) + ";base64,"
 	if item.inline != nil {
 		data := item.inline.data
 		length := 0
@@ -712,10 +954,29 @@ func dataURL(item mediaItem) (io.Reader, int64, error) {
 		if length != len(data) {
 			payload = &spaceSkipper{data: data}
 		}
-		return io.MultiReader(strings.NewReader(header), payload, strings.NewReader(`"`)), int64(len(header) + length + 1), nil
+		return io.MultiReader(strings.NewReader(header), payload), int64(len(header) + length), nil
 	}
 	encoded := base64.StdEncoding.EncodedLen(len(item.raw))
-	return io.MultiReader(strings.NewReader(header), &base64Reader{raw: item.raw}, strings.NewReader(`"`)), int64(len(header) + encoded + 1), nil
+	return io.MultiReader(strings.NewReader(header), &base64Reader{raw: item.raw}), int64(len(header) + encoded), nil
+}
+
+func (m *callMedia) ModerationImageDigest(ref string, limit int64) ([32]byte, int64, bool) {
+	var digest [32]byte
+	item, ok := m.item(ref)
+	if !ok || mediaKind(item.mime, item.filename) != "image" ||
+		(item.inline != nil && int64(len(item.inline.data)) > limit) {
+		return digest, 0, false
+	}
+	reader, size, err := dataURLText(item)
+	if err != nil || size > limit {
+		return digest, 0, false
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, reader); err != nil {
+		return digest, 0, false
+	}
+	hash.Sum(digest[:0])
+	return digest, size, true
 }
 
 // safeMime is mime when it is a plain type/subtype, otherwise

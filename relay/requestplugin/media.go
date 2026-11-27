@@ -71,39 +71,141 @@ func (m inlineMedia) dimensions() (int, int) {
 // scanMedia finds the inline media of a JSON body and returns the body with
 // each media string replaced by "[media:N]", the view a stage hook reads.
 func scanMedia(body []byte) ([]byte, []inlineMedia) {
-	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) {
+	return scanHookMedia(body, mediaViewPolicy{})
+}
+
+type mediaViewPolicy struct {
+	moderation bool
+	format     string
+	imageForm  bool
+	dialogue   bool
+}
+
+func (policy mediaViewPolicy) literalTextField(key string) bool {
+	if !policy.moderation {
+		return false
+	}
+	switch key {
+	case "content", "text", "prompt", "negative_prompt", "query", "lyrics", "gpt_description_prompt":
+		return true
+	case "input":
+		switch policy.format {
+		case "openai_responses", "openai_responses_compaction", "openai_alpha_search", "embedding", "openai_audio":
+			return true
+		}
+	}
+	return false
+}
+
+func scanHookMedia(body []byte, policy mediaViewPolicy) ([]byte, []inlineMedia) {
+	declaredImages := policy.dialogue || (policy.moderation && policy.format == "openai_image")
+	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) &&
+		!bytes.Contains(body, []byte("input_audio")) &&
+		!(policy.moderation && (bytes.Contains(body, []byte(`"source"`)) || bytes.Contains(body, []byte(`\u00`)))) &&
+		!(declaredImages && bytes.Contains(body, []byte(`"data"`))) {
 		return body, nil
 	}
 	var view bytes.Buffer
-	view.Grow(len(body))
+	view.Grow(min(len(body), 64<<10))
 	var media []inlineMedia
-	walkMedia(gjson.ParseBytes(body), "", "", &view, &media)
+	walkMedia(gjson.ParseBytes(body), "", "", "", &view, &media, policy)
 	if len(media) == 0 {
 		return body, nil
 	}
 	return view.Bytes(), media
 }
 
-func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia) {
+type mediaObject struct {
+	raw       gjson.Result
+	effective map[string]gjson.Result
+}
+
+func newMediaObject(value gjson.Result, moderationInput bool) mediaObject {
+	object := mediaObject{raw: value}
+	if moderationInput {
+		object.effective = make(map[string]gjson.Result)
+		value.ForEach(func(name, member gjson.Result) bool {
+			object.effective[name.Str] = member
+			return true
+		})
+	}
+	return object
+}
+
+func (object mediaObject) Get(name string) gjson.Result {
+	if object.effective != nil {
+		return object.effective[name]
+	}
+	return object.raw.Get(name)
+}
+
+func (object mediaObject) ForEach(visit func(name, member gjson.Result) bool) {
+	if object.effective == nil {
+		object.raw.ForEach(visit)
+		return
+	}
+	object.raw.ForEach(func(name, member gjson.Result) bool {
+		return object.effective[name.Str].Index != member.Index || visit(name, member)
+	})
+}
+
+func moderationImagePart(kind string) bool {
+	return kind == "image" || kind == "image_url" || kind == "input_image"
+}
+
+func (object mediaObject) imageMIMEField() string {
+	for _, name := range []string{"media_type", "mediaType", "mime_type", "mimeType"} {
+		if mediaKind(strings.TrimSpace(object.Get(name).Str), "") == "image" {
+			return name
+		}
+	}
+	return ""
+}
+
+func (object mediaObject) declaresDialogueImage(kind string) bool {
+	return moderationImagePart(kind) || (kind == "" && !object.Get("content").Exists() && object.Get("data").Exists() && object.imageMIMEField() != "")
+}
+
+func walkMedia(value gjson.Result, pointer, key, parentType string, view *bytes.Buffer, media *[]inlineMedia, policy mediaViewPolicy) {
+	moderationInput := policy.moderation
+	imageRequest := moderationInput && policy.format == "openai_image"
+	imagePosition := imageRequest && moderationImagePosition(pointer)
 	switch {
 	case value.IsObject():
+		object := newMediaObject(value, moderationInput)
 		mimeMember := ""
-		if value.Get("type").Str == "base64" && value.Get("media_type").Type == gjson.String {
+		blockType := object.Get("type").Str
+		if moderationInput && (policy.dialogue || key == "source") {
+			blockType = strings.ToLower(strings.TrimSpace(blockType))
+		}
+		if blockType == "base64" && object.Get("media_type").Type == gjson.String {
 			mimeMember = "media_type"
+		} else if moderationInput && key == "source" && blockType == "base64" && object.Get("mediaType").Type == gjson.String {
+			mimeMember = "mediaType"
 		} else if key == "inlineData" || key == "inline_data" {
 			for _, name := range []string{"mimeType", "mime_type"} {
-				if value.Get(name).Type == gjson.String {
+				if object.Get(name).Type == gjson.String {
 					mimeMember = name
 				}
 			}
-		} else if key == "input_audio" && value.Get("format").Type == gjson.String {
+		} else if key == "input_audio" && object.Get("format").Type == gjson.String {
 			mimeMember = "format"
+		}
+		sourceParent, sourceMember := strings.CutSuffix(pointer, "/source")
+		imageSource := key == "source" && ((policy.dialogue && moderationImagePart(parentType)) ||
+			(imageRequest && sourceMember && moderationImagePosition(sourceParent))) &&
+			(blockType == "" || blockType == "base64" || blockType == "url")
+		imagePart := imagePosition || imageSource || (policy.dialogue && object.declaresDialogueImage(blockType))
+		if imagePart {
+			if field := object.imageMIMEField(); field != "" {
+				mimeMember = field
+			}
 		}
 		view.WriteByte('{')
 		first := true
 		own := len(*media)
 		filename := ""
-		value.ForEach(func(name, member gjson.Result) bool {
+		object.ForEach(func(name, member gjson.Result) bool {
 			if !first {
 				view.WriteByte(',')
 			}
@@ -111,18 +213,36 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 			view.WriteString(name.Raw)
 			view.WriteByte(':')
 			memberPointer := pointer + "/" + escapePointer(name.String())
-			if mimeMember != "" && name.String() == "data" && member.Type == gjson.String {
-				item := inlineMedia{path: memberPointer, mimePath: pointer + "/" + mimeMember, mime: value.Get(mimeMember).Str, data: member.Str}
+			if moderationInput && key == "source" && blockType == "text" && name.Str == "data" {
+				view.WriteString(member.Raw)
+				return true
+			}
+			imageField := imagePart && (name.Str == "url" || name.Str == "data" || name.Str == "base64")
+			geminiFileURI := policy.dialogue && (key == "fileData" || key == "file_data") && (name.Str == "fileUri" || name.Str == "file_uri")
+			if (imageField || geminiFileURI) && member.Type == gjson.String {
+				if item, ok := inlineDataURL(strings.TrimSpace(member.Str), memberPointer); ok {
+					writePlaceholder(view, media, item)
+					return true
+				}
+			}
+			if mimeMember != "" && name.Str == "data" && member.Type == gjson.String && (!imagePart || !strings.Contains(member.Str, ":")) {
+				item := inlineMedia{path: memberPointer, mimePath: pointer + "/" + mimeMember, mime: object.Get(mimeMember).Str, data: member.Str}
+				if moderationInput {
+					item.mime = strings.TrimSpace(item.mime)
+				}
+				if imagePart {
+					item.data = strings.TrimSpace(item.data)
+				}
 				if mimeMember == "format" {
 					item.mimePath, item.mime, item.audio = "", "audio/"+strings.ToLower(item.mime), true
 				}
 				writePlaceholder(view, media, item)
 				return true
 			}
-			if name.String() == "filename" && member.Type == gjson.String {
+			if name.Str == "filename" && member.Type == gjson.String {
 				filename = member.Str
 			}
-			walkMedia(member, memberPointer, name.String(), view, media)
+			walkMedia(member, memberPointer, name.Str, blockType, view, media, policy)
 			return true
 		})
 		view.WriteByte('}')
@@ -135,25 +255,45 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 	case value.IsArray():
 		view.WriteByte('[')
 		index := 0
+		elementKey := ""
+		if policy.literalTextField(key) {
+			elementKey = key
+		}
 		value.ForEach(func(_, item gjson.Result) bool {
 			if index > 0 {
 				view.WriteByte(',')
 			}
-			walkMedia(item, fmt.Sprintf("%s/%d", pointer, index), "", view, media)
+			walkMedia(item, fmt.Sprintf("%s/%d", pointer, index), elementKey, "", view, media, policy)
 			index++
 			return true
 		})
 		view.WriteByte(']')
 	case value.Type == gjson.String:
-		if header, data, found := strings.Cut(value.Str, ","); found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
-			mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
-			writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, data: data})
+		if policy.literalTextField(key) || (policy.imageForm && !imagePosition) {
+			view.WriteString(value.Raw)
+			return
+		}
+		text := value.Str
+		if imagePosition || (moderationInput && (key == "image_url" || strings.HasSuffix(pointer, "/image_url/url"))) {
+			text = strings.TrimSpace(text)
+		}
+		if item, ok := inlineDataURL(text, pointer); ok {
+			writePlaceholder(view, media, item)
 			return
 		}
 		view.WriteString(value.Raw)
 	default:
 		view.WriteString(value.Raw)
 	}
+}
+
+func inlineDataURL(text, pointer string) (inlineMedia, bool) {
+	header, data, found := strings.Cut(text, ",")
+	if !found || !strings.HasPrefix(header, "data:") || !strings.HasSuffix(header, ";base64") {
+		return inlineMedia{}, false
+	}
+	mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
+	return inlineMedia{path: pointer, mime: mime, data: data}, true
 }
 
 func writePlaceholder(view *bytes.Buffer, media *[]inlineMedia, item inlineMedia) {

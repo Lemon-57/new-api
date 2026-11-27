@@ -238,6 +238,10 @@ func taskPluginImageResponseFormat(request pluginruntime.ProtocolRequestContext)
 // is surfaced so a client sees the vendor reason instead of raw JSON.
 func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
 	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
+	if policyErr := requestplugin.TaskContentAuditError(taskErr); policyErr != nil {
+		c.JSON(policyErr.StatusCode, requestplugin.ContentAuditErrorBody(types.RelayFormatOpenAIImage, policyErr, c.GetString(common.RequestIdKey)))
+		return
+	}
 	status := http.StatusInternalServerError
 	if taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
 		status = taskErr.StatusCode

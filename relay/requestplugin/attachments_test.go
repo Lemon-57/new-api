@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"strings"
 	"testing"
 	"time"
@@ -314,6 +315,46 @@ func TestFormFileAttachments(t *testing.T) {
 	require.Len(t, record, 1)
 	assert.Equal(t, []relaycommon.RequestPluginAttachment{{Kind: "document", Mime: "text/plain", Status: "unchecked", Reason: "not_rewritable"}}, record[0].Attachments)
 	assert.Equal(t, raw.Bytes(), storedBody(t, c))
+
+	t.Run("image moderation groups multipart images by role", func(t *testing.T) {
+		var encoded bytes.Buffer
+		writer := multipart.NewWriter(&encoded)
+		for _, field := range []string{"mask", "image[0]", "markup", "image[1]"} {
+			header := textproto.MIMEHeader{
+				"Content-Disposition": {fmt.Sprintf(`form-data; name=%q; filename=%q`, field, field+".png")},
+				"Content-Type":        {"image/png"},
+			}
+			if field == "image[0]" {
+				header.Set("Content-Disposition", `form-data; name="image[0]"; filename="blob"`)
+				header.Del("Content-Type")
+			}
+			part, err := writer.CreatePart(header)
+			require.NoError(t, err)
+			_, err = part.Write(testPNG(t, 1, 1))
+			require.NoError(t, err)
+		}
+		require.NoError(t, writer.Close())
+		form, view, err := readForm(writer.Boundary(), encoded.Bytes())
+		require.NoError(t, err)
+		media := newCallMedia(&requestMedia{}, view, nil, form)
+		media.moderationInput, media.moderationFormat = true, "openai_image"
+		attachments := media.Attachments()
+		fields := []string{"image[0]", "image[1]", "mask", "markup"}
+		require.Len(t, attachments, len(fields))
+		for index, field := range fields {
+			attachment := attachments[index]
+			assert.Equal(t, field, attachment.Path)
+			info, found := media.Media(attachment.Ref)
+			require.True(t, found)
+			filename := field + ".png"
+			if field == "image[0]" {
+				filename = "blob"
+			}
+			assert.Equal(t, filename, info.Filename)
+			assert.Equal(t, "image", attachment.Kind)
+			assert.Equal(t, "image/png", info.Mime)
+		}
+	})
 }
 
 // utils.fetch sends the data of each ref its body names, streamed from the
@@ -328,6 +369,20 @@ func TestFetchSendsAttachments(t *testing.T) {
 	request := receive(t, received)
 	assert.JSONEq(t, `{"input":["`+dataURI("image/png", pngData)+`","https://example.com/b.png"]}`, request.Body)
 	assert.Equal(t, []relaycommon.RequestPluginAttachment{{Kind: "image", Mime: "image/png", Status: "checked"}, {Kind: "image", Status: "checked"}}, outcome.Record[0].Attachments)
+
+	t.Run("moderation records the selected URL after JSON escaping", func(t *testing.T) {
+		const address = "https://example.invalid/garden.png?view=front&size=tiny"
+		view := chatBody(`{"type":"image_url","image_url":{"url":"` + address + `"}}`)
+		media := newCallMedia(&requestMedia{}, []byte(view), nil, nil)
+		media.moderationInput, media.moderationFormat = true, "openai"
+		require.Len(t, media.Attachments(), 1)
+		const outbound = `{"input":[{"type":"image_url","image_url":{"url":"https://example.invalid/garden.png?view=front\u0026size=tiny"}}]}`
+		reader, _, err := media.FetchModerationBody(outbound)
+		require.NoError(t, err)
+		assert.Nil(t, reader, "a URL does not need a media stream")
+		record, _ := media.record()
+		assert.Equal(t, []relaycommon.RequestPluginAttachment{{Kind: "image", Status: "checked"}}, record)
+	})
 
 	// A body may send at most maxFetchMedia refs.
 	refs := make([]string, maxFetchMedia+1)

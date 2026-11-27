@@ -77,23 +77,46 @@ func PluginFetcher(plugin *jsplugin.LoadedPlugin, baseURL, proxy string, setting
 // instance's own service, not a channel's upstream, so requests use no
 // channel proxy and always verify TLS; a redirect reaches the plugin as it is.
 func RequestPluginFetcher(plugin *jsplugin.LoadedPlugin, config json.RawMessage) jsplugin.Fetcher {
+	if plugin.Meta.Key == "content-moderation" && slices.Contains(plugin.Meta.RequiredCapabilities, jsplugin.CapabilityModerationAudit) {
+		keys := moderationKeysForPlugin(plugin, config)
+		if keys == nil {
+			return func(context.Context, jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+				return jsplugin.FetchResponse{}, &moderationFetchFailure{class: "configuration_error", message: "invalid moderation endpoint"}
+			}
+		}
+		return keys.wrap(requestPluginFetchTransport(plugin, config, keys.proxy))
+	}
+	if plugin.Meta.Key == "content-moderation" && HasManagedModerationKeys(config) {
+		return func(context.Context, jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+			return jsplugin.FetchResponse{}, &moderationFetchFailure{class: "configuration_error", message: "the moderation plugin does not support managed credentials"}
+		}
+	}
+	return requestPluginFetchTransport(plugin, config, "")
+}
+
+func requestPluginFetchTransport(plugin *jsplugin.LoadedPlugin, config json.RawMessage, configuredProxy string) jsplugin.Fetcher {
 	hosts := append(slices.Clone(plugin.Meta.AllowedHosts), plugin.ConfigURLHosts(config)...)
-	send := func(ctx context.Context, request jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+	proxy := ""
+	var proxyErr error
+	if configuredProxy != "" {
+		proxy, proxyErr = NormalizeProxyURL(configuredProxy)
+		if proxy == "" {
+			proxyErr = errors.New("invalid moderation proxy URL")
+		}
+	}
+	return func(ctx context.Context, request jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
 		if err := jsplugin.ValidateServiceURL(request.URL, hosts); err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
-		client, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+		if proxyErr != nil {
+			return jsplugin.FetchResponse{}, &moderationFetchFailure{class: "configuration_error", message: "invalid moderation proxy URL"}
+		}
+		client, err := GetHttpClientWithProxySettings(proxy, dto.ChannelSettings{})
 		if err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
 		return sendPluginFetch(ctx, plugin, client, request)
 	}
-	if plugin.Meta.Key == "content-moderation" && slices.Contains(plugin.Meta.RequiredCapabilities, jsplugin.CapabilityModerationAudit) {
-		if keys := moderationKeys(config); keys != nil {
-			return keys.wrap(send)
-		}
-	}
-	return send
 }
 
 // sendPluginFetch sends one checked utils.fetch request with client. A

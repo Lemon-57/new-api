@@ -28,9 +28,14 @@ type FetchRequest struct {
 	// BodyStream, when set, is what the POST sends instead of Body: Body
 	// with the media refs it names replaced by their data URLs, BodySize
 	// bytes long.
-	BodyStream io.Reader
-	BodySize   int64
-	ReplayBody func() (io.Reader, int64, error)
+	BodyStream                io.Reader
+	BodySize                  int64
+	ReplayBody                func() (io.Reader, int64, error)
+	ModerationHasImages       bool
+	ModerationImageHashes     [][32]byte
+	ModerationIncomplete      bool
+	ModerationTextFingerprint *ModerationTextFingerprint `json:"-"`
+	moderationImages          []string
 }
 
 type FetchResponse struct {
@@ -43,11 +48,12 @@ type FetchResponse struct {
 // (docs/plugin-api/v1.md). A fetcher reads at most MaxFetchBodyBytes+1 bytes
 // so that the engine can reject a longer body.
 const (
-	maxFetchesPerCall   = 4
-	fetchTimeout        = 15 * time.Second
-	maxFetchTimePerCall = 30 * time.Second
-	MaxFetchBodyBytes   = 1 << 20
-	maxFetchURLBytes    = 64 << 10
+	maxFetchesPerCall             = 4
+	fetchTimeout                  = 15 * time.Second
+	maxFetchTimePerCall           = 30 * time.Second
+	maxModerationFetchTimePerCall = 182 * time.Second
+	MaxFetchBodyBytes             = 1 << 20
+	maxFetchURLBytes              = 64 << 10
 )
 
 type fetcherContextKey struct{}
@@ -75,10 +81,12 @@ type runtimeCall struct {
 	watchdog  *runtimeWatchdog
 	// holdsSlot and parked are what the call holds of the engine's
 	// semaphore and parked tokens; release returns exactly that.
-	holdsSlot bool
-	parked    bool
-	fetches   int
-	fetchTime time.Duration
+	holdsSlot                 bool
+	parked                    bool
+	fetches                   int
+	fetchTime                 time.Duration
+	moderationHistoryRead     bool
+	moderationTextFingerprint *ModerationTextFingerprint
 }
 
 func (c *runtimeCall) release() {
@@ -100,7 +108,8 @@ func (c *runtimeCall) fetch(r *moejs.Realm, argument moejs.Value) (moejs.Value, 
 	if c.fetcher == nil {
 		return moejs.Undefined(), fmt.Errorf("utils.fetch is not available in %s", c.hook)
 	}
-	request, host, wantBytes, err := fetchRequest(r, argument, postFetchHooks[c.hook])
+	allowModeration := c.engine.moderationInput && c.hook == "ingress"
+	request, host, wantBytes, err := fetchRequest(r, argument, postFetchHooks[c.hook], allowModeration)
 	if err != nil {
 		return moejs.Undefined(), err
 	}
@@ -108,25 +117,48 @@ func (c *runtimeCall) fetch(r *moejs.Realm, argument moejs.Value) (moejs.Value, 
 	if c.fetches >= maxFetchesPerCall {
 		return moejs.Undefined(), fmt.Errorf("utils.fetch allows at most %d requests per hook call", maxFetchesPerCall)
 	}
-	remaining := maxFetchTimePerCall - c.fetchTime
+	callBudget, limit := maxFetchTimePerCall, fetchTimeout
+	if c.engine.moderationAudit && (c.hook == "ingress" || c.hook == ReplyHook) {
+		if c.engine.key == "content-moderation" {
+			callBudget = maxModerationFetchTimePerCall
+		}
+		limit = callBudget
+	}
+	remaining := callBudget - c.fetchTime
 	if remaining <= 0 {
-		return moejs.Undefined(), fmt.Errorf("utils.fetch requests used up their %s per hook call", maxFetchTimePerCall)
+		return moejs.Undefined(), fmt.Errorf("utils.fetch requests used up their %s per hook call", callBudget)
 	}
 	c.fetches++
-	timeout, timeoutCause := fetchTimeout, fmt.Errorf("utils.fetch to %s timed out after %s", host, fetchTimeout)
-	if remaining < fetchTimeout {
-		timeout, timeoutCause = remaining, fmt.Errorf("utils.fetch to %s ran past the %s of requests per hook call", host, maxFetchTimePerCall)
+	timeout, timeoutCause := limit, fmt.Errorf("utils.fetch to %s timed out after %s", host, limit)
+	if remaining < limit {
+		timeout, timeoutCause = remaining, fmt.Errorf("utils.fetch to %s ran past the %s of requests per hook call", host, callBudget)
+	}
+	if allowModeration && request.ModerationIncomplete {
+		request.ModerationTextFingerprint = c.moderationTextFingerprint
+	}
+	c.moderationTextFingerprint = nil
+	if request.ModerationHasImages {
+		c.prepareModerationImages(&request)
+		request.moderationImages = nil
 	}
 
 	if source := c.mediaSource(); source != nil && request.Body != "" {
+		fetchBody := source.FetchBody
+		if allowModeration {
+			moderationMedia, ok := source.(moderationMediaSource)
+			if !ok {
+				return moejs.Undefined(), r.TypeError("utils.fetch moderation media is unavailable")
+			}
+			fetchBody = moderationMedia.FetchModerationBody
+		}
 		// The media refs of the request go out as data URLs, streamed from
 		// the request body.
-		if request.BodyStream, request.BodySize, err = source.FetchBody(request.Body); err != nil {
+		if request.BodyStream, request.BodySize, err = fetchBody(request.Body); err != nil {
 			return moejs.Undefined(), r.TypeError("utils.fetch: %s", err)
 		}
 		if request.BodyStream != nil && c.engine.key == "content-moderation" && c.hook == "ingress" {
 			body := request.Body
-			request.ReplayBody = func() (io.Reader, int64, error) { return source.FetchBody(body) }
+			request.ReplayBody = func() (io.Reader, int64, error) { return fetchBody(body) }
 		}
 	}
 
@@ -197,7 +229,7 @@ func (c *runtimeCall) fetch(r *moejs.Realm, argument moejs.Value) (moejs.Value, 
 // responseType?}, plus body when allowPost is set. wantBytes is a
 // responseType of "bytes": the body is returned as an ArrayBuffer instead of
 // parsed JSON or text.
-func fetchRequest(r *moejs.Realm, argument moejs.Value, allowPost bool) (request FetchRequest, host string, wantBytes bool, err error) {
+func fetchRequest(r *moejs.Realm, argument moejs.Value, allowPost, allowModeration bool) (request FetchRequest, host string, wantBytes bool, err error) {
 	if !argument.IsObject() {
 		return FetchRequest{}, "", false, r.TypeError("utils.fetch request must be an object")
 	}
@@ -265,6 +297,34 @@ func fetchRequest(r *moejs.Realm, argument moejs.Value, allowPost bool) (request
 				return FetchRequest{}, "", false, r.TypeError("utils.fetch body must be a string")
 			}
 			request.Body, hasBody = text, true
+		case "moderationImages":
+			if !allowModeration {
+				return FetchRequest{}, "", false, r.TypeError("utils.fetch request has unsupported member %q", name)
+			}
+			values, isArray := value.([]any)
+			if !isArray {
+				return FetchRequest{}, "", false, r.TypeError("utils.fetch moderationImages must be an array of strings")
+			}
+			request.ModerationHasImages = len(values) > 0
+			if len(values) <= maxModerationSampleImages {
+				request.moderationImages = make([]string, 0, len(values))
+				for _, item := range values {
+					image, isString := item.(string)
+					if !isString {
+						return FetchRequest{}, "", false, r.TypeError("utils.fetch moderationImages must be an array of strings")
+					}
+					request.moderationImages = append(request.moderationImages, image)
+				}
+			}
+		case "moderationIncomplete":
+			if !allowModeration {
+				return FetchRequest{}, "", false, r.TypeError("utils.fetch request has unsupported member %q", name)
+			}
+			incomplete, isBool := value.(bool)
+			if !isBool {
+				return FetchRequest{}, "", false, r.TypeError("utils.fetch moderationIncomplete must be a boolean")
+			}
+			request.ModerationIncomplete = incomplete
 		default:
 			return FetchRequest{}, "", false, r.TypeError("utils.fetch request has unsupported member %q", name)
 		}

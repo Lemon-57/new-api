@@ -2,7 +2,9 @@ package jsplugin
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -822,6 +825,65 @@ export function report() {}`, Options{})
 	require.NoError(t, err)
 	assert.True(t, reporter.Meta.HasTransformPart())
 	assert.Equal(t, []string{ReportHook}, reporter.TransformHooks())
+}
+
+func TestModerationFetchSamplesDistinctImages(t *testing.T) {
+	plugin, err := CompilePlugin(`export const meta = {apiVersion: 1, key: "content-moderation", name: "Moderation", version: "1.0.0", author: {name: "Fixture"}, requiredCapabilities: ["moderation-audit@1", "moderation-input@1"]};
+export function ingress(ctx, req) {
+  const text = {type: "text", text: "[media:1]"};
+  const image = {type: "image_url", image_url: {url: req.body.selected}};
+  utils.fetch({url: "https://review.example.invalid/v1/moderations", method: "POST", body: JSON.stringify({input: [text, image]}), moderationImages: req.body.candidates});
+  return {action: "continue"};
+}
+export function moderationJudge() { return {action: "continue"}; }`, Options{})
+	require.NoError(t, err)
+	const remote = "https://images.example.invalid/garden.png"
+	for _, fixture := range []struct {
+		name, selected      string
+		candidates, allowed []string
+		completeFingerprint bool
+	}{
+		{"copies do not get extra opportunities", "[media:1]", []string{"[media:0]", "[media:1]", remote}, []string{"[media:0]", remote}, true},
+		{"distinct candidates keep the selected image", remote, []string{"[media:0]", remote}, []string{remote}, true},
+		{"unavailable material keeps the original selection", "[media:1]", []string{"[media:0]", "[media:1]", "[media:2]"}, []string{"[media:1]"}, false},
+		{"a selection outside the candidate list is not changed", "[media:3]", []string{"[media:0]", "[media:1]", remote}, []string{"[media:3]"}, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			body, err := common.Marshal(map[string]any{"selected": fixture.selected, "candidates": fixture.candidates})
+			require.NoError(t, err)
+			var sent FetchRequest
+			ctx := WithFetcher(t.Context(), func(_ context.Context, request FetchRequest) (FetchResponse, error) {
+				sent = request
+				return FetchResponse{Status: 200, Body: []byte(`{}`)}, nil
+			})
+			result, err := plugin.CallTransform(ctx, TransformContext{Stage: "ingress", Media: moderationDuplicateImagesFixture{}}, TransformRequest{Body: body})
+			require.NoError(t, err)
+			assert.Equal(t, "continue", result.Action)
+			assert.Contains(t, fixture.allowed, gjson.Get(sent.Body, "input.1.image_url.url").Str)
+			assert.Equal(t, "[media:1]", gjson.Get(sent.Body, "input.0.text").Str)
+			if fixture.completeFingerprint {
+				assert.Equal(t, [][32]byte{sha256.Sum256([]byte(moderationDuplicateImage)), sha256.Sum256([]byte(remote))}, sent.ModerationImageHashes)
+			} else {
+				assert.Empty(t, sent.ModerationImageHashes)
+			}
+		})
+	}
+}
+
+const moderationDuplicateImage = "data:image/png;base64,YQ=="
+
+type moderationDuplicateImagesFixture struct{ MediaSource }
+
+func (moderationDuplicateImagesFixture) ModerationImageDigest(ref string, limit int64) ([32]byte, int64, bool) {
+	size := int64(len(moderationDuplicateImage))
+	if size > limit || (ref != "[media:0]" && ref != "[media:1]") {
+		return [32]byte{}, 0, false
+	}
+	return sha256.Sum256([]byte(moderationDuplicateImage)), size, true
+}
+
+func (moderationDuplicateImagesFixture) FetchModerationBody(string) (io.Reader, int64, error) {
+	return nil, 0, nil
 }
 
 func TestFetchPostInCredentialHooks(t *testing.T) {

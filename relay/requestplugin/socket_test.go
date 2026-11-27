@@ -1,25 +1,37 @@
 package requestplugin
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 // realtimePlugin checks the text of Realtime client events at ingress: it
@@ -51,11 +63,13 @@ type realtimeSession struct {
 	target []string
 }
 
-func newRealtimeSession(t *testing.T) *realtimeSession {
+func newRealtimeSession(t *testing.T, group string) *realtimeSession {
 	t.Helper()
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
-	c.Set("group", "default")
+	ctx := context.WithValue(t.Context(), common.RequestIdKey, "req-1")
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/realtime", nil)
+	c.Set("group", group)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
 	c.Set("id", 5)
 	c.Set("username", "alice")
 	c.Set("token_id", 9)
@@ -99,7 +113,7 @@ func realtimeDone(part gin.H) []byte {
 func TestRealtimeClientEvents(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"rt","name":"Realtime","plugin":"rp-realtime","enabled":true,"global":true}]`)
 	registerRealtimePlugin(t)
-	session := newRealtimeSession(t)
+	session := newRealtimeSession(t, "default")
 	require.NotNil(t, session.Realtime)
 
 	patched, dropped := session.ClientEvent("session.update", []byte(`{"type":"session.update","session":{"instructions":"keep the secret","voice":"alloy"}}`))
@@ -159,14 +173,20 @@ func TestRealtimeClientEvents(t *testing.T) {
 	assert.Equal(t, "unchecked", info.RequestPluginSteps[len(info.RequestPluginSteps)-1].Action)
 }
 
-// A session no instance matches gets no plugin state; one whose instances
-// do not check replies or report passes every server event untouched.
-func TestRealtimeUnusedIsFree(t *testing.T) {
+func TestRealtimeUnusedEventsPassThrough(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"other","name":"Other","plugin":"rp-reply","enabled":true,"global":true,"models":["other-model"]}]`)
-	assert.Nil(t, newRealtimeSession(t).Realtime)
+	inactive := newRealtimeSession(t, "default")
+	require.NotNil(t, inactive.Realtime)
+	create := []byte(`{"type":"response.create","response":{"input":"unchanged fixture"}}`)
+	patched, dropped := inactive.ClientEvent("response.create", create)
+	assert.Nil(t, patched)
+	assert.False(t, dropped)
+	assert.Empty(t, inactive.client)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { inactive.ClientEvent("response.create", create) }))
+	assert.False(t, inactive.HandlesServerEvents())
 
 	setInstances(t, `[{"id":"stages","name":"Stages","plugin":"rp-stages","enabled":true,"global":true}]`)
-	session := newRealtimeSession(t)
+	session := newRealtimeSession(t, "default")
 	require.NotNil(t, session.Realtime)
 	delta := realtimeDelta("response.text.delta", "hello")
 	session.ServerEvent("response.text.delta", delta, nil, 0)
@@ -175,11 +195,116 @@ func TestRealtimeUnusedIsFree(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(100, func() { session.ServerEvent("response.text.delta", delta, nil, 0) }))
 }
 
+func TestRealtimeAppliesCommittedSitePromptGuardToOpenSessions(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setInstances(t, `[]`)
+	var driver gorm.Dialector = sqlite.Open(":memory:")
+	switch engine := os.Getenv("TEST_REALTIME_GUARD_DIALECT"); engine {
+	case "", "sqlite":
+	case "mysql":
+		dsn := os.Getenv("TEST_MYSQL_DSN")
+		require.NotEmpty(t, dsn)
+		driver = mysql.Open(dsn)
+	case "postgres":
+		dsn := os.Getenv("TEST_POSTGRES_DSN")
+		require.NotEmpty(t, dsn)
+		driver = postgres.Open(dsn)
+	default:
+		t.Fatalf("unknown Realtime test database: %s", engine)
+	}
+	database, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "realtime_guard_fixture_"}})
+	require.NoError(t, err)
+	connection, err := database.DB()
+	require.NoError(t, err)
+	connection.SetMaxOpenConns(1)
+	versionQuery := "SELECT version()"
+	if driver.Name() == "sqlite" {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	var databaseVersion string
+	require.NoError(t, database.Raw(versionQuery).Scan(&databaseVersion).Error)
+	t.Logf("database: %s %s", driver.Name(), databaseVersion)
+	previousDB, previousOptions, previousType := model.DB, common.OptionMap, common.MainDatabaseType()
+	previousRisk := model.ActiveModerationRiskControl().Err() == nil
+	model.DB, common.OptionMap = database, map[string]string{}
+	common.SetMainDatabaseType(common.DatabaseType(driver.Name()))
+	tables := []any{&model.Option{}, &model.SystemTask{}, &model.PromptGuardJob{}, &model.PromptGuardQueueGate{},
+		&model.ContentModerationAudit{}, &model.ContentModerationAuditDetail{}}
+	t.Cleanup(func() {
+		assert.NoError(t, database.Migrator().DropTable(tables...))
+		model.DB, common.OptionMap = previousDB, previousOptions
+		common.SetMainDatabaseType(previousType)
+		assert.NoError(t, connection.Close())
+	})
+	require.NoError(t, database.AutoMigrate(tables...))
+	version, err := model.ReadRequestPluginConfigVersion(t.Context())
+	require.NoError(t, err)
+	version, err = model.SaveModerationRiskControl(t.Context(), version, false)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx := context.Background()
+		require.NoError(t, model.DB.Where(&model.Option{Key: model.SitePromptGuardOption}).Delete(&model.Option{}).Error)
+		current, err := model.ReadRequestPluginConfigVersion(ctx)
+		require.NoError(t, err)
+		_, err = model.SaveModerationRiskControl(ctx, current, previousRisk)
+		require.NoError(t, err)
+		require.NoError(t, model.LoadOptionsFromDatabase())
+	})
+	protected := newRealtimeSession(t, "default")
+	excluded := newRealtimeSession(t, "other")
+	const event = `{"type":"session.update","event_id":"evt_guard_policy","session":{"instructions":"Review the synthetic instruction","voice":"alloy"}}`
+	send := func(session *realtimeSession) bool {
+		if session.Realtime == nil {
+			return false
+		}
+		patched, dropped := session.ClientEvent("session.update", []byte(event))
+		assert.Nil(t, patched)
+		return dropped
+	}
+	assert.False(t, send(protected), "a paused policy does not check the connection")
+	var scanned atomic.Int32
+	scanner := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		scanned.Add(1)
+		body, err := io.ReadAll(request.Body)
+		if !assert.NoError(t, err) {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.Equal(t, "Review the synthetic instruction", gjson.GetBytes(body, "messages.0.content").Str)
+		_, _ = io.WriteString(writer, `{"choices":[{"message":{"content":"Safety: Unsafe\nCategories: Violent"}}]}`)
+	}))
+	t.Cleanup(scanner.Close)
+	version, err = model.SaveModerationRiskControl(t.Context(), version, true)
+	require.NoError(t, err)
+	version, err = model.SaveSitePromptGuard(t.Context(), version, model.SitePromptGuardPolicy{Groups: []string{"default"},
+		Config: []byte(fmt.Sprintf(`{"promptGuardMode":"blocking","promptGuardEndpoints":[{"name":"local","url":%q}]}`, scanner.URL))})
+	require.NoError(t, err)
+	assert.False(t, send(excluded), "a current policy must not widen its group scope")
+	assert.True(t, send(protected), "the existing connection must apply the newly committed site policy")
+	assert.EqualValues(t, 1, scanned.Load())
+	require.Len(t, protected.client, 1)
+	assert.Equal(t, service.PromptGuardBlocked, gjson.Get(protected.client[0], "error.code").Str)
+	assert.Equal(t, "evt_guard_policy", gjson.Get(protected.client[0], "error.event_id").Str)
+	_, err = model.SaveModerationRiskControl(t.Context(), version, false)
+	require.NoError(t, err)
+	assert.False(t, send(protected), "pausing a policy applies to the next event without reconnecting")
+	assert.EqualValues(t, 1, scanned.Load())
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		rows, _, err := model.ListContentModerationAudits(t.Context(), model.ContentModerationAuditFilter{RequestID: "req-1", Limit: 5})
+		if assert.NoError(check, err) && assert.Len(check, rows, 1) {
+			assert.Equal(check, model.ModerationAuditBlock, rows[0].Decision)
+			assert.Equal(check, "openai_realtime", rows[0].GuardProtocol)
+			assert.Equal(check, "websocket", rows[0].GuardTransport)
+			assert.Equal(check, "default", rows[0].GroupName)
+		}
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
 // Text deltas go through the reply check: a mask rewrites the text the
 // client gets, response.done included.
 func TestRealtimeReplyMasksText(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"]}}]`)
-	session := newRealtimeSession(t)
+	session := newRealtimeSession(t, "default")
 	session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
 	session.ServerEvent("response.text.delta", realtimeDelta("response.text.delta", "the secret "), nil, 0)
 	session.ServerEvent("response.text.delta", realtimeDelta("response.text.delta", "is out"), nil, 0)
@@ -244,7 +369,7 @@ func TestRealtimeReplyStops(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			setupReplyPlugins(t, `[{"id":"policy","name":"Policy","plugin":"rp-reply","enabled":true,"global":true,"config":`+tc.config+`}]`)
-			session := newRealtimeSession(t)
+			session := newRealtimeSession(t, "default")
 			session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
 			for _, delta := range tc.deltas {
 				session.ServerEvent(tc.name, realtimeDelta(tc.name, delta), nil, 0)
@@ -287,7 +412,7 @@ func TestRealtimeReport(t *testing.T) {
 	setupReplyPlugins(t, `[]`)
 	registerNetPlugin(t)
 	setInstances(t, `[{"id":"sink","name":"Sink","plugin":"rp-net","enabled":true,"global":true,"config":{"url":"`+server.URL+`/report"}}]`)
-	session := newRealtimeSession(t)
+	session := newRealtimeSession(t, "default")
 	require.NotNil(t, session.Realtime)
 	for range 2 {
 		session.ServerEvent("response.created", []byte(`{"type":"response.created","response":{"id":"resp_1"}}`), nil, 0)
@@ -320,7 +445,7 @@ func TestResponsesSocket(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["bad"]}}]`)
 	c, _ := replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt")
-	_, _, _, apiErr := SocketIngress(c, types.RelayFormatOpenAIResponses)
+	_, _, _, apiErr := SocketIngress(c, types.RelayFormatOpenAIResponses, true, "")
 	require.Nil(t, apiErr)
 	info := replyInfo(types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
 	var sent []string
@@ -349,7 +474,7 @@ func TestResponsesSocket(t *testing.T) {
 	assert.Nil(t, ResponsesSocket(c, info, func([]byte) {}))
 	setInstances(t, `[]`)
 	c, _ = replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
-	changed, steps, record, apiErr := SocketIngress(c, types.RelayFormatOpenAIResponses)
+	changed, steps, record, apiErr := SocketIngress(c, types.RelayFormatOpenAIResponses, true, "")
 	assert.False(t, changed)
 	assert.Nil(t, steps)
 	assert.Nil(t, record)
@@ -505,7 +630,7 @@ func TestReportCaptureFollowsScope(t *testing.T) {
 
 	c, _ = reportContext(t, `{"model":"gpt","messages":[]}`, time.Now())
 	c.Set("group", "vip")
-	_, _, _, apiErr = SocketIngress(c, types.RelayFormatOpenAIResponses)
+	_, _, _, apiErr = SocketIngress(c, types.RelayFormatOpenAIResponses, true, "")
 	require.Nil(t, apiErr)
 	socket := ResponsesSocket(c, newInfo(), func([]byte) {})
 	require.NotNil(t, socket)

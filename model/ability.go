@@ -176,6 +176,14 @@ func GetChannel(
 // predicate used by the memory-cache path. A failed channel lookup fails
 // closed when a task-plugin identity is required and fails open otherwise.
 func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterExcludeChannelIDs {
+			abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
+				_, excluded := filter.ExcludedChannelIDs[ability.ChannelId]
+				return !excluded
+			})
+		}
+	}
 	if len(abilities) == 0 {
 		return nil
 	}

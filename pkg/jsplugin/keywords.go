@@ -32,11 +32,12 @@ var keywordBuilds atomic.Int64
 // non-empty lines, trimmed. Its matchers are built when a hook first matches
 // with them and then shared by every call.
 type keywordList struct {
-	hash    [sha256.Size]byte
-	words   []string
-	longest int
-	once    [2]sync.Once
-	built   [2]*keywordMatcher
+	hash       [sha256.Size]byte
+	words      []string
+	longest    int
+	moderation *moderationKeywordList
+	once       [2]sync.Once
+	built      [2]*keywordMatcher
 }
 
 type keywordMatcher struct {
@@ -106,13 +107,23 @@ func (l *keywordList) matcher(caseSensitive bool) *keywordMatcher {
 // find returns the distinct keywords in text, as the list spells them, in
 // the order they first end in text; at most limit.
 func (m *keywordMatcher) find(text string, limit int) []string {
+	found, _ := m.search(text, limit, nil)
+	return found
+}
+
+func (m *keywordMatcher) search(text string, limit int, configured []string) ([]string, string) {
 	if m.machine == nil || text == "" {
-		return nil
+		return nil, ""
 	}
 	if m.spelling != nil {
 		text = strings.ToLower(text)
 	}
 	var found []string
+	var preferred string
+	var matches map[string]struct{}
+	if len(configured) > 0 {
+		matches = make(map[string]struct{})
+	}
 	// Each chunk starts with the last runes of the one before, one fewer
 	// than the longest keyword, so a keyword across two chunks lies whole in
 	// the second; one that ends in those runes was found in the first.
@@ -128,18 +139,33 @@ func (m *keywordMatcher) find(text string, limit int) []string {
 			if m.spelling != nil {
 				word = m.spelling[word]
 			}
-			if slices.Contains(found, word) {
-				continue
+			if len(found) < limit && !slices.Contains(found, word) {
+				found = append(found, word)
 			}
-			if found = append(found, word); len(found) == limit {
-				return found
+			if matches != nil {
+				if word == configured[0] {
+					preferred, matches = word, nil
+				} else {
+					matches[word] = struct{}{}
+				}
+			}
+			if len(found) == limit && matches == nil {
+				return found, preferred
 			}
 		}
 		if rest == "" {
-			return found
+			break
 		}
 		chunk = append(chunk[:0], chunk[len(chunk)-(m.longest-1):]...)
 	}
+	if matches != nil {
+		for _, word := range configured {
+			if _, matched := matches[word]; matched {
+				return found, word
+			}
+		}
+	}
+	return found, preferred
 }
 
 // instanceKeywords is what an instance config's keywords fields hold, for
@@ -196,9 +222,18 @@ func instanceKeywordsOf(pluginKey string, tctx *TransformContext) *instanceKeywo
 			list = previous.lists[field]
 		} else {
 			list = newKeywordList(value.Str, hash)
+			if pluginKey == "content-moderation" && field == "auditKeywords" {
+				list.moderation = newModerationKeywordList(list.words)
+			}
 		}
 		entry.lists[field] = list
-		summary := fmt.Sprintf(`{"count":%d,"longest":%d}`, len(list.words), list.longest)
+		var summary string
+		if moderation := list.moderation; moderation != nil {
+			summary = fmt.Sprintf(`{"count":%d,"longest":%d,"caseInsensitiveCount":%d,"longestCodePoints":%d}`,
+				len(list.words), list.longest, moderation.caseInsensitiveCount, moderation.longestCodePoints)
+		} else {
+			summary = fmt.Sprintf(`{"count":%d,"longest":%d}`, len(list.words), list.longest)
+		}
 		if view, err := sjson.SetRawBytes(entry.view, gjson.Escape(field), []byte(summary)); err == nil {
 			entry.view = view
 		}
@@ -256,7 +291,16 @@ func (c *runtimeCall) keywords(r *moejs.Realm, fieldArgument, textArgument, opti
 	}
 	var found []string
 	if list := instanceKeywordsOf(c.engine.key, c.transform).lists[field]; list != nil {
-		found = list.matcher(caseSensitive).find(text, maxKeywordMatches)
+		matcher := list.matcher(caseSensitive)
+		if field == "auditKeywords" && c.engine.moderationAudit && c.hook == "ingress" && c.transform.ModerationKeyword != nil {
+			var preferred string
+			found, preferred = matcher.search(text, maxKeywordMatches, list.words)
+			if preferred != "" {
+				c.transform.ModerationKeyword(preferred, text)
+			}
+		} else {
+			found = matcher.find(text, maxKeywordMatches)
+		}
 	}
 	items := make([]moejs.Value, len(found))
 	for index, word := range found {

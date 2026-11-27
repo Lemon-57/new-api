@@ -628,6 +628,9 @@ func PinTaskPluginEndpoint() gin.HandlerFunc {
 			return
 		}
 		if claimedModel != pinnedEndpoint.Model {
+			if !enforceTokenModelAccess(c, pinnedEndpoint.Model, strings.TrimSpace(claimedModel)) {
+				return
+			}
 			if rewriteErr := rewriteTaskPluginJSONModel(c, pinnedEndpoint.Model); rewriteErr != nil {
 				abortWithOpenAiMessage(c, http.StatusBadRequest, "Invalid task protocol request")
 				return
@@ -1638,6 +1641,19 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 	}
 	pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedRoute)
 	pinned, ok := pinnedValue.(pluginruntime.PinnedRoute)
+	policyErr := requestplugin.TaskContentAuditError(taskErr)
+	if policyErr != nil && c.Request.Method == http.MethodPost {
+		path := c.Request.URL.Path
+		switch path {
+		case "/v1/systemone", "/typesafe/v1/systemone", "/v1/tasks/typesafe":
+			native := pinned.Plugin != nil && pinned.Plugin.Meta.Key == "typesafe"
+			generic := path == "/v1/tasks/typesafe" && c.GetString("expected_task_plugin_key") == "typesafe"
+			if native || generic {
+				c.JSON(policyErr.StatusCode, requestplugin.ContentAuditErrorBody(types.RelayFormatClaude, policyErr, c.GetString(common.RequestIdKey)))
+				return true
+			}
+		}
+	}
 	if !exists || !ok || pinned.Plugin == nil {
 		return false
 	}
@@ -1688,7 +1704,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 			sanitized.Code),
 	)
 	message := sanitized.Message
-	if requestID != "" {
+	if requestID != "" && policyErr == nil {
 		message = common.MessageWithRequestId(sanitized.Message, requestID)
 	}
 	c.JSON(sanitized.HTTPStatus, &dto.TaskError{
@@ -1846,6 +1862,9 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 				folded = target.Alias
 			}
 			if folded != "" {
+				if !enforceTokenModelAccess(c, folded, strings.TrimSpace(modelName)) {
+					return
+				}
 				if rewriteErr := rewriteTaskPluginJSONModel(c, folded); rewriteErr != nil {
 					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": rewriteErr.Error(), "type": "invalid_request_error"}})
 					return

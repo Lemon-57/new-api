@@ -104,7 +104,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			if !newAPIError.IsLocalContentAudit() {
+				newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			}
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
@@ -113,6 +115,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
 				c.Header("Content-Type", "application/json; charset=utf-8")
+				if body := requestplugin.ContentAuditErrorBody(relayFormat, newAPIError, requestId); body != nil {
+					c.JSON(newAPIError.StatusCode, body)
+					return
+				}
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
@@ -136,7 +142,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	var ingressSteps []relaycommon.RequestPluginStep
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		requestplugin.StartRealtime(c)
-	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
+		ingress := &relaycommon.RelayInfo{}
+		newAPIError = requestplugin.CheckSitePromptGuardActivation(c, ingress)
+		ingressSteps, ingressRecord = ingress.RequestPluginSteps, ingress.RequestPluginRecord
+	} else {
+		ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat)
+	}
+	if newAPIError != nil {
 		// The request reached no channel; its error log shows what the
 		// plugins did.
 		ingress := &relaycommon.RelayInfo{}
@@ -177,6 +189,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	newAPIError = requestplugin.CheckSelectedGroupModeration(c, relayInfo, true)
+	if newAPIError == nil {
+		newAPIError = requestplugin.CheckHTTPCyberSession(c, true)
+	}
+	if newAPIError != nil {
+		service.RecordRelayErrorLog(c, 0, newAPIError, relayInfo)
+		return
+	}
+
 	generalSettings := operation_setting.GetGeneralSetting()
 	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
@@ -212,6 +233,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
+		if newAPIError = requestplugin.CheckSelectedGroupModeration(c, relayInfo, false); newAPIError != nil {
+			service.RecordRelayErrorLog(c, 0, newAPIError, relayInfo)
+			break
+		}
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
 			break
@@ -250,6 +275,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 
+		requestplugin.RecordUpstreamCyberPolicy(c, relayInfo, newAPIError.StatusCode, newAPIError)
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 
@@ -277,6 +303,32 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	requestID := c.GetString(common.RequestIdKey)
+	if body := requestplugin.ContentAuditErrorBody(format, apiError, requestID); body != nil {
+		switch format {
+		case types.RelayFormatClaude:
+			if data, err := common.Marshal(body); err == nil {
+				helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: "error"}, string(data))
+			}
+		case types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+			if requestID == "" {
+				requestID = common.GetUUID()
+			}
+			const eventType = "response.failed"
+			response := gin.H{"id": "resp_" + strings.ReplaceAll(requestID, "-", ""), "object": "response", "created_at": time.Now().Unix(),
+				"model": common.GetContextKeyString(c, constant.ContextKeyOriginalModel), "status": "failed", "output": []any{},
+				"error": gin.H{"code": apiError.GetErrorCode(), "message": apiError.MaskSensitiveError()}}
+			if data, err := common.Marshal(gin.H{"type": eventType, "response": response}); err == nil {
+				_ = helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: eventType}, string(data))
+			}
+		case types.RelayFormatGemini:
+			_ = helper.ObjectData(c, body)
+		default:
+			_ = helper.ObjectData(c, body)
+			helper.Done(c)
+		}
+		return
+	}
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
@@ -580,6 +632,9 @@ func RelayTask(c *gin.Context) {
 func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if taskErr == nil {
 		return nil
+	}
+	if policyErr := requestplugin.TaskContentAuditError(taskErr); policyErr != nil {
+		return policyErr
 	}
 	err := taskErr.Error
 	if err == nil {
@@ -980,7 +1035,7 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
-	if taskErr.StatusCode == http.StatusTooManyRequests {
+	if taskErr.StatusCode == http.StatusTooManyRequests && requestplugin.TaskContentAuditError(taskErr) == nil {
 		taskErr.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
 	}
 	c.JSON(taskErr.StatusCode, taskErr)
@@ -989,6 +1044,9 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 // taskSubmissionAPIError adapts a task error for the shared relay error paths.
 // TaskError.Error is nil for many local rejections, so fall back to the message.
 func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
+	if policyErr := requestplugin.TaskContentAuditError(taskErr); policyErr != nil {
+		return policyErr
+	}
 	err := taskErr.Error
 	if err == nil {
 		err = errors.New(taskErr.Message)

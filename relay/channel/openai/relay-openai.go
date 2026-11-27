@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -119,6 +120,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var toolCount int
 	var usage = &dto.Usage{}
 	var lastStreamData string
+	var cyberError *types.NewAPIError
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
@@ -129,6 +131,13 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				common.SysLog(common.LogText("error handling stream format: %s", err.Error()))
 				sr.Error(err)
 			}
+		}
+		if cyberPolicy := service.ParseUpstreamCyberPolicy(common.StringToByteSlice(data), http.StatusOK); cyberPolicy != nil {
+			info.StreamStatus.MarkFailed(string(cyberPolicy.GetErrorCode()), "invalid_request_error", http.StatusOK)
+			requestplugin.RecordUpstreamCyberPolicy(c, info, http.StatusOK, cyberPolicy)
+			cyberError = cyberPolicy
+			sr.Stop(nil)
+			return
 		}
 		if len(data) > 0 {
 			if lastStreamData != "" {
@@ -143,6 +152,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		}
 	})
+	if cyberError != nil {
+		return nil, cyberError
+	}
 
 	info.StreamStatus.RequireTerminal()
 
@@ -257,6 +269,10 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	if cyberPolicy := service.ParseUpstreamCyberPolicy(responseBody, resp.StatusCode); cyberPolicy != nil {
+		requestplugin.RecordUpstreamCyberPolicy(c, info, resp.StatusCode, cyberPolicy)
+		return nil, cyberPolicy
 	}
 	logger.LogDebug(c, "upstream response body: %s", responseBody)
 	// Unmarshal to simpleResponse

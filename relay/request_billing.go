@@ -2,10 +2,12 @@ package relay
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -59,10 +61,33 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 	if apiErr == nil {
 		return nil
 	}
+	if service.IsUpstreamCyberPolicy(apiErr) {
+		settleUpstreamCyberPolicy(c, info, service.UpstreamCyberPolicyUsage(apiErr))
+		return apiErr
+	}
 	apiErr = service.NormalizeViolationFeeError(apiErr)
 	if info.Billing != nil {
 		info.Billing.Refund(c)
 	}
 	service.ChargeViolationFeeIfNeeded(c, info, apiErr)
 	return apiErr
+}
+
+func settleUpstreamCyberPolicy(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
+	common.SetContextKey(c, constant.ContextKeyAdminRejectReason, model.ModerationAuditCyberPolicy)
+	if usage != nil && usage.TotalTokens > 0 {
+		service.PostTextConsumeQuota(c, info, usage, nil)
+		return
+	}
+	if err := service.SettleBilling(c, info, 0); err != nil {
+		logger.LogError(c, common.LogText("error settling billing: %s", err.Error()))
+	}
+	other := model.NewLogOther()
+	other.SetPublic("error_code", model.ModerationAuditCyberPolicy)
+	other.SetPublic("request_path", c.Request.URL.Path)
+	service.AppendRelayLogAdminInfo(c, info, other)
+	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+		ChannelId: info.GetChannelID(), ModelName: info.OriginModelName, TokenName: c.GetString("token_name"), TokenId: info.TokenId,
+		UseTimeSeconds: int(time.Since(info.StartTime).Seconds()), IsStream: info.IsStream, Group: info.UsingGroup, Other: other,
+	})
 }

@@ -185,9 +185,42 @@ export type RequestPluginDryRunStep = {
   error?: string
 }
 
+export type ModerationKeyLoad = {
+  active: number
+  total: number
+  success: number
+  errors: number
+  avg_latency_ms?: number
+}
+
+export type ModerationKeyTraffic = {
+  synchronous_ingress: ModerationKeyLoad
+  background: ModerationKeyLoad
+  reply: ModerationKeyLoad
+}
+
+export type ModerationKeyStatus = {
+  slot: number
+  anonymous?: boolean
+  result: string
+  status_code?: number
+  checked_at?: string
+  retry_at?: string
+  failure_count?: number
+  success_count?: number
+  active?: number
+  calls?: number
+  success?: number
+  errors?: number
+  latency_ms?: number
+  avg_latency_ms?: number
+  traffic?: ModerationKeyTraffic
+}
+
 export type RequestPluginDryRunResult = {
   rejected: { code: string; message: string; instance: string } | null
   failed: { instance: string; error: string } | null
+  moderation_keys?: ModerationKeyStatus[]
   steps: RequestPluginDryRunStep[] | null
   body: unknown
   headers?: { set?: Record<string, string> | null; remove?: string[] | null }

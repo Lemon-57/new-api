@@ -2,6 +2,7 @@ package jsplugin
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -387,8 +388,9 @@ type UsageFieldSchema struct {
 }
 
 type LoadedPlugin struct {
-	Meta   Meta
-	Engine *Engine
+	Meta         Meta
+	Engine       *Engine
+	sourceDigest [sha256.Size]byte
 }
 
 // UsesSubmitEventDelta reports whether SSE submissions go through
@@ -596,6 +598,17 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 	}
 	engine.key = meta.Key
 	engine.version = meta.Version
+	engine.moderationAudit = slices.Contains(meta.RequiredCapabilities, CapabilityModerationAudit)
+	engine.moderationInput = slices.Contains(meta.RequiredCapabilities, CapabilityModerationInput)
+	if engine.moderationInput {
+		hasJudge, judgeErr := engine.HasCallablePath(context.Background(), moderationJudgeHook)
+		if judgeErr != nil {
+			return nil, judgeErr
+		}
+		if !slices.Contains(meta.transformHooks, "ingress") || !hasJudge {
+			return nil, fmt.Errorf("%s requires ingress and %s", CapabilityModerationInput, moderationJudgeHook)
+		}
+	}
 	var requiredHooks []string
 	if meta.HasTaskPart() {
 		requiredHooks = []string{"buildSubmitRequest", "parseSubmitResponse", "parseTaskResult"}
@@ -778,7 +791,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 	if err = validateProviderHooks(meta, engine); err != nil {
 		return nil, err
 	}
-	return &LoadedPlugin{Meta: meta, Engine: engine}, nil
+	return &LoadedPlugin{Meta: meta, Engine: engine, sourceDigest: sha256.Sum256([]byte(source))}, nil
 }
 
 // taskOnlyMetaFields are the manifest fields only a task part reads.
@@ -838,6 +851,16 @@ func validateProviderHooks(meta Meta, engine *Engine) error {
 
 func (r *Registry) Get(platform string) (*LoadedPlugin, bool) {
 	return r.Generation().Get(platform)
+}
+
+func (r *Registry) MatchesFactorySource(plugin *LoadedPlugin) bool {
+	if plugin == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	factory := r.factory[plugin.Meta.Key]
+	return factory != nil && plugin.sourceDigest == factory.sourceDigest
 }
 
 // GetIgnoringMasterSwitch returns the plugin of key as Get does, and with
@@ -1579,8 +1602,20 @@ func normalizeV1Meta(meta *Meta) error {
 		if name == CapabilitySubmitSSEDelta && !slices.Contains(meta.SubmitResponseTypes, "sse") {
 			return fmt.Errorf("%s requires submitResponseTypes to include sse", name)
 		}
-		if name == CapabilityModerationAudit && meta.Key != "content-moderation" {
-			return fmt.Errorf("%s is reserved for content-moderation", name)
+		if name == CapabilityModerationAudit || name == CapabilityModerationInput || name == CapabilityModerationBaseURL || name == CapabilityModerationProxyRef ||
+			name == CapabilityModerationIngressView || name == CapabilityModerationPreparedInput {
+			if meta.Key != "content-moderation" {
+				return fmt.Errorf("%s is reserved for content-moderation", name)
+			}
+			if name != CapabilityModerationAudit && !slices.Contains(meta.RequiredCapabilities, CapabilityModerationAudit) {
+				return fmt.Errorf("%s requires %s", name, CapabilityModerationAudit)
+			}
+			if name == CapabilityModerationIngressView && !slices.Contains(meta.RequiredCapabilities, CapabilityModerationInput) {
+				return fmt.Errorf("%s requires %s", name, CapabilityModerationInput)
+			}
+			if name == CapabilityModerationPreparedInput && !slices.Contains(meta.RequiredCapabilities, CapabilityModerationIngressView) {
+				return fmt.Errorf("%s requires %s", name, CapabilityModerationIngressView)
+			}
 		}
 		seenCapabilities[name] = true
 	}

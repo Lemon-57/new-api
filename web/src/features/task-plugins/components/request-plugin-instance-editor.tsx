@@ -49,8 +49,7 @@ import { resolveModelProvider } from '@/lib/model-provider'
 import { localizedPluginName } from '../lib/plugin-name'
 import {
   fromRequestPluginConfigDraft,
-  requestPluginConfigDefaults,
-  toRequestPluginConfigDraft,
+  requestPluginInstanceConfigDraft,
 } from '../lib/request-plugins'
 import type { RequestPluginInstance } from '../types'
 import { RequestPluginConfigForm } from './request-plugin-config-form'
@@ -63,6 +62,7 @@ import { RequestPluginTryPanel } from './request-plugin-try-panel'
 
 type RequestPluginInstanceEditorProps = {
   open: boolean
+  hideLegacyPromptGuard?: boolean
   /** Null adds a new instance, starting with the choice of plugin. */
   instance: RequestPluginInstance | null
   plugins: TaskPluginOption[]
@@ -202,15 +202,13 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
     models.length > 0 ? 'chosen' : 'all'
   )
   const plugin = props.plugins.find((item) => item.key === pluginKey)
-  const [draft, setDraft] = useState(() => {
-    const defaults = requestPluginConfigDefaults(plugin?.configSchema)
-    const saved = props.instance?.config
-    const initial =
-      pluginKey === 'content-moderation'
-        ? { ...defaults, ...saved }
-        : (saved ?? defaults)
-    return toRequestPluginConfigDraft(plugin?.configSchema, initial)
-  })
+  const [draft, setDraft] = useState(() =>
+    requestPluginInstanceConfigDraft(
+      pluginKey,
+      plugin?.configSchema,
+      props.instance?.config
+    )
+  )
   // Problems show as the admin edits; the rest show once a save is tried.
   const [showAllErrors, setShowAllErrors] = useState(false)
   // An instance whose plugin is gone keeps its saved settings untouched.
@@ -228,13 +226,9 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
   const pick = (key: string) => {
     const next = props.plugins.find((item) => item.key === key)
     setPluginKey(key)
+    setEnabled(key !== 'content-moderation')
     setName(next ? localizedPluginName(next, i18n.language) : key)
-    setDraft(
-      toRequestPluginConfigDraft(
-        next?.configSchema,
-        requestPluginConfigDefaults(next?.configSchema)
-      )
-    )
+    setDraft(requestPluginInstanceConfigDraft(key, next?.configSchema))
     setShowAllErrors(false)
   }
 
@@ -421,6 +415,8 @@ function InstanceEditorDialog(props: RequestPluginInstanceEditorProps) {
             {plugin ? (
               <RequestPluginConfigForm
                 pluginKey={pluginKey}
+                instanceId={props.instance?.id}
+                hideLegacyPromptGuard={props.hideLegacyPromptGuard}
                 schema={plugin.configSchema}
                 draft={draft}
                 errors={parsed.errors}

@@ -237,7 +237,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					localUsage.OutputTokenDetails.AudioTokens += audioToken
 				}
 
-				if plugins != nil {
+				if plugins.HandlesServerEvents() {
 					var responseUsage *dto.RealtimeUsage
 					if realtimeEvent.Response != nil {
 						responseUsage = realtimeEvent.Response.Usage

@@ -67,6 +67,11 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 		db, _ = newAuditTestDatabase(t, dialect, dsn)
 	}
 	logDB, _ := newAuditTestDatabase(t, dialect, dsn)
+	if dialect == "sqlite" {
+		connection, err := logDB.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, connection.Close()) })
+	}
 	db.Logger = logger.Default.LogMode(logger.Silent)
 	logDB.Logger = logger.Default.LogMode(logger.Silent)
 	versionQuery := "SELECT VERSION()"

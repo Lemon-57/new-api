@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
@@ -84,10 +85,11 @@ type responsesWSControl struct {
 // Only the request worker reads or changes billing state. Socket readers pass
 // bounded messages to it; cancellation never performs an independent refund.
 type responsesWSCallState struct {
-	inbox    chan responsesWSMessage
-	controls chan responsesWSControl
-	done     chan struct{}
-	terminal *responsesWSMessage
+	inbox     chan responsesWSMessage
+	controls  chan responsesWSControl
+	done      chan struct{}
+	terminal  *responsesWSMessage
+	firstTurn bool
 	// A nonzero closeCode ends the connection after this request.
 	closeCode   int
 	closeReason string
@@ -117,14 +119,16 @@ type responsesWSSession struct {
 
 	// These fields belong to the serial request worker and describe the actual
 	// established connection. Per-request token/user data is never stored here.
-	lastResponseID  string
-	lockedModel     string
-	lockedChannelID int
-	lockedGroup     string
-	lockedKey       string
-	lockedKeyIndex  int
-	lockedContext   map[appconstant.ContextKey]any
-	lockedRoute     dto.AdvancedCustomRoute
+	lastResponseID      string
+	lockedModel         string
+	lockedChannelID     int
+	lockedGroup         string
+	lockedAuditProvider string
+	lockedKey           string
+	lockedKeyIndex      int
+	lockedContext       map[appconstant.ContextKey]any
+	lockedRoute         dto.AdvancedCustomRoute
+	cyberPolicyBlocked  bool
 }
 
 func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner ResponsesWSRequestRunner) *types.NewAPIError {
@@ -175,7 +179,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			}
 			continue
 		}
-		state := &responsesWSCallState{inbox: make(chan responsesWSMessage), controls: make(chan responsesWSControl, 1), done: make(chan struct{})}
+		state := &responsesWSCallState{inbox: make(chan responsesWSMessage), controls: make(chan responsesWSControl, 1), done: make(chan struct{}), firstTurn: s.nextEventIndex == 0}
 		if !s.tryReserveCurrent(state) {
 			s.sendError(envelope.EventID, streamID, types.NewErrorWithStatusCode(errors.New("another response.create is already in progress on this websocket connection"), types.ErrorCodeInvalidRequest, http.StatusConflict, types.ErrOptionWithSkipRetry()))
 			continue
@@ -216,7 +220,11 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 			}
 		}
 		if state.closeCode != 0 {
-			s.shutdown(state.closeCode, state.closeReason)
+			if apiErr.IsLocalContentAudit() {
+				s.shutdownPeers(websocket.FormatCloseMessage(state.closeCode, state.closeReason), websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			} else {
+				s.shutdown(state.closeCode, state.closeReason)
+			}
 		}
 		s.current = nil
 		close(state.done)
@@ -237,14 +245,48 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		upstreamURLs = common.UpstreamAddresses(c)
 		return callErr
 	})
-	if apiErr != nil && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
+	if apiErr.IsLocalContentAudit() {
+		state.closeCode, state.closeReason = responsesWSContentAuditClose(apiErr)
+	} else if apiErr != nil && !service.IsUpstreamCyberPolicy(apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
 		state.closeCode = websocket.ClosePolicyViolation
+	}
+}
+
+func responsesWSContentAuditClose(apiErr *types.NewAPIError) (int, string) {
+	switch apiErr.GetErrorCode() {
+	case service.CyberSessionBlocked:
+		return websocket.ClosePolicyViolation, "session blocked by cyber-security policy"
+	case types.ErrorCodeContentPolicyViolation:
+		reason := strings.ToValidUTF8(apiErr.MaskSensitiveError(), "")
+		const maxCloseReasonBytes = 123
+		if len(reason) > maxCloseReasonBytes {
+			end := maxCloseReasonBytes
+			for !utf8.RuneStart(reason[end]) {
+				end--
+			}
+			reason = reason[:end]
+		}
+		return websocket.ClosePolicyViolation, reason
+	case service.PromptGuardBlocked:
+		return 4403, service.PromptGuardBlocked
+	default:
+		return websocket.CloseTryAgainLater, string(apiErr.GetErrorCode())
 	}
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
+	if modelName == "" && s.lockedModel != "" {
+		declared := false
+		ojson.GetBytesNoCopy(create.Body, "@this").ForEach(func(key, _ ojson.Result) bool {
+			declared = strings.EqualFold(key.Str, "model")
+			return !declared
+		})
+		if !declared {
+			modelName = s.lockedModel
+		}
+	}
 	started := time.Now()
 	var info *relaycommon.RelayInfo
 	billingPrepared := false
@@ -280,32 +322,71 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, modelName)
 	common.SetContextKey(c, appconstant.ContextKeyRequestStartTime, time.Now())
-	// As on HTTP, the request plugins' ingress reads the create before the
-	// model access and channel checks; a changed body is decoded again.
-	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SocketIngress(c, types.RelayFormatOpenAIResponses)
+	if s.cyberPolicyBlocked && !appmodel.ModerationLogOnlyUser(c.GetInt("id")) {
+		rejection := requestplugin.RejectCyberSession(c)
+		service.RecordRelayErrorLog(c, 0, rejection, nil)
+		return rejection
+	}
+	if apiErr = checkResponsesWSModelAccess(c, modelName, create.Body); apiErr != nil {
+		return apiErr
+	}
+	if create.Request.Model == "" {
+		body := ojson.NewDoc(create.Body)
+		if err := body.Set("model", modelName); err != nil {
+			return newResponsesWSInvalidRequestError(err)
+		}
+		create.Body, create.Request.Model = body.Bytes(), modelName
+		c.Request.Body = io.NopCloser(bytes.NewReader(create.Body))
+		c.Request.ContentLength = int64(len(create.Body))
+	}
+	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SocketIngress(c, types.RelayFormatOpenAIResponses, state.firstTurn, s.lockedAuditProvider)
 	if ingressErr != nil {
 		ingress := &relaycommon.RelayInfo{}
 		ingress.SetRequestPluginIngress(ingressSteps, ingressRecord)
 		service.RecordRelayErrorLog(c, 0, ingressErr, ingress)
 		return ingressErr
 	}
+	usingGroup := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
 	if changed {
 		if apiErr = reloadResponsesWSCreate(c, &create); apiErr != nil {
 			return apiErr
 		}
 	}
-	if apiErr = checkResponsesWSModelAccess(c, modelName); apiErr != nil {
-		return apiErr
-	}
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
+	auditUnrouted := func(checkCachedSession bool) *types.NewAPIError {
+		unrouted := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAIResponses, OriginModelName: modelName, UsingGroup: usingGroup, StartTime: started}
+		unrouted.SetRequestPluginIngress(ingressSteps, ingressRecord)
+		rejection := requestplugin.CheckUnroutedModeration(c, unrouted)
+		if rejection == nil && checkCachedSession {
+			rejection = requestplugin.CheckSocketCyberSession(c, true, false)
+		}
+		if rejection != nil {
+			info = unrouted
+			service.RecordRelayErrorLog(c, 0, rejection, info)
+		}
+		return rejection
+	}
 
 	if s.lockedChannelID != 0 {
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
+			if usingGroup != "auto" {
+				if rejection := auditUnrouted(false); rejection != nil {
+					return rejection
+				}
+			}
 			return apiErr
 		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 		info.IsStream = true
 		info.SetRequestPluginIngress(ingressSteps, ingressRecord)
+		apiErr = requestplugin.CheckSelectedGroupModeration(c, info, true)
+		if apiErr == nil {
+			apiErr = requestplugin.CheckSocketCyberSession(c, false, true)
+		}
+		if apiErr != nil {
+			service.RecordRelayErrorLog(c, 0, apiErr, info)
+			return apiErr
+		}
 		common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
 		if apiErr = PrepareRequestBilling(c, info); apiErr != nil {
 			return apiErr
@@ -322,11 +403,16 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
 	} else {
-		retry := &service.RetryParam{Ctx: c, TokenGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), ModelName: modelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
+		retry := &service.RetryParam{Ctx: c, TokenGroup: usingGroup, ModelName: modelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
 		for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
 			var channel *appmodel.Channel
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
+				if !billingPrepared {
+					if rejection := auditUnrouted(true); rejection != nil {
+						return rejection
+					}
+				}
 				return apiErr
 			}
 			service.AppendUsedChannel(c, channel.Id)
@@ -334,6 +420,16 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 				info.IsStream = true
 				info.SetRequestPluginIngress(ingressSteps, ingressRecord)
+			}
+			if apiErr = requestplugin.CheckSelectedGroupModeration(c, info, !billingPrepared); apiErr != nil {
+				service.RecordRelayErrorLog(c, 0, apiErr, info)
+				return apiErr
+			}
+			if !billingPrepared {
+				if apiErr = requestplugin.CheckSocketCyberSession(c, true, true); apiErr != nil {
+					service.RecordRelayErrorLog(c, 0, apiErr, info)
+					return apiErr
+				}
 				common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
 				if apiErr = PrepareRequestBilling(c, info); apiErr != nil {
 					return apiErr
@@ -376,6 +472,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
+			s.lockedAuditProvider = requestplugin.SelectedModerationProvider(c)
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
 			s.lockedRoute, _ = connectionOtherSettings(c, channel).AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
 			s.lockedContext = make(map[appconstant.ContextKey]any)
@@ -424,6 +521,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			return &incoming
 		}
 		openAIErr := stopErr.ToOpenAIError(common.UpstreamAddresses(c)...)
+		if stopErr.IsLocalContentAudit() {
+			openAIErr.Type = "invalid_request_error"
+		}
 		body, _ := common.Marshal(&responsesWSErrorEvent{Type: "error", Status: stopErr.StatusCode, EventID: create.EventID, StreamID: create.StreamID, ResponseID: responseID, Error: &openAIErr})
 		return &responsesWSMessage{kind: websocket.TextMessage, body: body}
 	}
@@ -467,6 +567,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
 			}
+			var cyberUsage *dto.Usage
 			if err := common.Unmarshal(incoming.body, &event); err != nil {
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
@@ -505,6 +606,14 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						continue
 					}
+					cyberPolicy := service.ParseUpstreamCyberPolicy(incoming.body, rejection.Status)
+					if cyberPolicy != nil {
+						s.cyberPolicyBlocked = s.cyberPolicyBlocked || !appmodel.ModerationLogOnlyUser(c.GetInt("id"))
+						requestplugin.RecordUpstreamCyberPolicy(c, info, http.StatusOK, cyberPolicy)
+						if !accepted {
+							return cyberPolicy
+						}
+					}
 					if accepted {
 						if rejection.Error != nil {
 							code := ""
@@ -514,13 +623,20 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 							info.StreamStatus.MarkFailed(code, rejection.Error.Type, rejection.Status)
 						}
 						accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+						if cyberPolicy != nil {
+							info.StreamStatus.MarkFailed(string(cyberPolicy.GetErrorCode()), "invalid_request_error", http.StatusOK)
+							cyberUsage = service.UpstreamCyberPolicyUsage(cyberPolicy)
+						}
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 						s.lastResponseID = responseID
 						state.terminal = terminalOf(incoming)
 						if ambiguous {
 							state.closeCode = websocket.CloseInternalServerErr
 						}
-						ConsumeResponsesQuota(c, info, accumulator.Finish())
+						if cyberUsage == nil {
+							cyberUsage = accumulator.Finish()
+						}
+						ConsumeResponsesQuota(c, info, cyberUsage)
 						return nil
 					}
 					if rejection.Error == nil {
@@ -545,6 +661,21 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				if event.Type == "response.failed" || event.Type == "response.error" {
+					if cyberPolicy := service.ParseUpstreamCyberPolicy(incoming.body, http.StatusOK); cyberPolicy != nil {
+						s.cyberPolicyBlocked = s.cyberPolicyBlocked || !appmodel.ModerationLogOnlyUser(c.GetInt("id"))
+						cyberUsage = service.UpstreamCyberPolicyUsage(cyberPolicy)
+						info.StreamStatus.MarkFailed(string(cyberPolicy.GetErrorCode()), "invalid_request_error", http.StatusOK)
+						requestplugin.RecordUpstreamCyberPolicy(c, info, http.StatusOK, cyberPolicy)
+						if event.Type == "response.error" {
+							info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+							s.lastResponseID = responseID
+							state.terminal = terminalOf(incoming)
+							ConsumeResponsesQuota(c, info, cyberUsage)
+							return nil
+						}
+					}
+				}
 			}
 			switch event.Type {
 			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
@@ -553,7 +684,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = terminalOf(incoming)
-				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				if cyberUsage != nil {
+					ConsumeResponsesQuota(c, info, cyberUsage)
+				} else {
+					ConsumeResponsesQuota(c, info, accumulator.Finish())
+				}
 				return nil
 			}
 			if stopErr == nil {
@@ -758,8 +893,8 @@ func reloadResponsesWSCreate(c *gin.Context, create *responsesWSCreateRequest) *
 // recordResponsesWSPluginError writes the error log of a create a request
 // plugin stopped; it shows what the plugins did.
 func recordResponsesWSPluginError(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
-	switch apiErr.GetErrorCode() {
-	case types.ErrorCodeRequestRejected, types.ErrorCodeRequestPluginFailed:
+	switch {
+	case apiErr.IsLocalContentAudit(), apiErr.GetErrorCode() == types.ErrorCodeRequestRejected, apiErr.GetErrorCode() == types.ErrorCodeRequestPluginFailed:
 		service.RecordRelayErrorLog(c, info.ChannelId, apiErr, info)
 	}
 }
@@ -892,6 +1027,11 @@ func (s *responsesWSSession) sendError(eventID, streamID string, apiErr *types.N
 // Close frames are control writes, which gorilla allows alongside a blocked
 // data writer, so shutdown takes no write lock and never waits for workers.
 func (s *responsesWSSession) shutdown(code int, reason string) {
+	frame := websocket.FormatCloseMessage(code, reason)
+	s.shutdownPeers(frame, frame)
+}
+
+func (s *responsesWSSession) shutdownPeers(clientFrame, targetFrame []byte) {
 	s.closeOnce.Do(func() {
 		s.cancel()
 		s.connectionMu.Lock()
@@ -901,10 +1041,9 @@ func (s *responsesWSSession) shutdown(code int, reason string) {
 		if unregister != nil {
 			unregister()
 		}
-		closeMessage := websocket.FormatCloseMessage(code, reason)
-		_ = s.client.WriteControl(websocket.CloseMessage, closeMessage, time.Now().Add(time.Second))
+		_ = s.client.WriteControl(websocket.CloseMessage, clientFrame, time.Now().Add(time.Second))
 		if target != nil {
-			_ = target.WriteControl(websocket.CloseMessage, closeMessage, time.Now().Add(time.Second))
+			_ = target.WriteControl(websocket.CloseMessage, targetFrame, time.Now().Add(time.Second))
 			_ = target.Close()
 		}
 		_ = s.client.Close()
@@ -1051,6 +1190,18 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 		status = http.StatusInternalServerError
 	}
 	openaiErr := apiErr.ToOpenAIError(upstreamURLs...)
+	if apiErr.IsLocalContentAudit() {
+		if apiErr.GetErrorCode() == service.CyberSessionBlocked {
+			return common.Marshal(gin.H{"type": "error", "event_id": "evt_cyber_session_blocked",
+				"error": gin.H{"type": openaiErr.Type, "code": openaiErr.Code, "message": openaiErr.Message}})
+		}
+		event := "evt_prompt_guard_rejected"
+		if apiErr.GetErrorCode() == types.ErrorCodeContentPolicyViolation {
+			event = "evt_content_moderation_blocked"
+		}
+		return common.Marshal(gin.H{"type": "error", "event_id": event,
+			"error": gin.H{"type": "invalid_request_error", "code": openaiErr.Code, "message": openaiErr.Message}})
+	}
 	return common.Marshal(&responsesWSErrorEvent{
 		Type:     "error",
 		Status:   status,
@@ -1064,7 +1215,7 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 // matching as the HTTP distributor. Unlike HTTP, it also runs for requests
 // pinned to a channel: the check is stricter there on purpose, because a
 // persistent connection keeps serving the model after the pin was resolved.
-func checkResponsesWSModelAccess(c *gin.Context, modelName string) *types.NewAPIError {
+func checkResponsesWSModelAccess(c *gin.Context, modelName string, body []byte) *types.NewAPIError {
 	if !common.GetContextKeyBool(c, appconstant.ContextKeyTokenModelLimitEnabled) {
 		return nil
 	}
@@ -1076,8 +1227,38 @@ func checkResponsesWSModelAccess(c *gin.Context, modelName string) *types.NewAPI
 	if !ok {
 		tokenModelLimit = map[string]bool{}
 	}
-	if !middleware.TokenModelLimitAllows(tokenModelLimit, modelName) {
-		return types.NewErrorWithStatusCode(fmt.Errorf("token is not allowed to use model %s", modelName), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	deniedModel := modelName
+	if middleware.TokenModelLimitAllows(tokenModelLimit, modelName) {
+		deniedModel = ""
+		var declaredModel bool
+		checkCandidate := func(key, value ojson.Result) bool {
+			if value.Type != ojson.String || !strings.EqualFold(key.Str, "model") {
+				return true
+			}
+			candidate := strings.TrimSpace(value.Str)
+			if candidate == "" {
+				return true
+			}
+			declaredModel = true
+			if candidate != modelName && !middleware.TokenModelLimitAllows(tokenModelLimit, candidate) {
+				deniedModel = candidate
+				return false
+			}
+			return true
+		}
+		root := ojson.GetBytesNoCopy(body, "@this")
+		root.ForEach(checkCandidate)
+		if !declaredModel {
+			root.ForEach(func(key, value ojson.Result) bool {
+				if strings.EqualFold(key.Str, "session") && value.IsObject() {
+					value.ForEach(checkCandidate)
+				}
+				return deniedModel == ""
+			})
+		}
+	}
+	if deniedModel != "" {
+		return types.NewErrorWithStatusCode(fmt.Errorf("token is not allowed to use model %s", deniedModel), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
 	return nil
 }

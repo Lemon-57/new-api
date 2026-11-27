@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ArrowDown, ArrowUp, Plus, X } from 'lucide-react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -47,6 +47,7 @@ type RequestPluginConfigRowsProps = {
   disabled?: boolean
   className?: string
   errorFor: (path: string) => RequestPluginFieldError | undefined
+  renderRowFooter?: (row: RequestPluginConfigRow) => ReactNode
   /** `path` names the row field that changed, when one did. */
   onChange: (rows: RequestPluginConfigRow[], path?: string) => void
 }
@@ -84,7 +85,7 @@ export function RequestPluginConfigRows(props: RequestPluginConfigRowsProps) {
   const fields = Object.entries(items?.properties ?? {})
   const properties = items?.properties ?? {}
   const required = new Set(items?.required ?? [])
-  const table = requestPluginRowsAsTable(items)
+  const table = !props.renderRowFooter && requestPluginRowsAsTable(items)
   const full =
     props.field.maxItems !== undefined &&
     props.rows.length >= props.field.maxItems
@@ -271,6 +272,7 @@ export function RequestPluginConfigRows(props: RequestPluginConfigRowsProps) {
                   )
                 })}
               </div>
+              {props.renderRowFooter?.(row)}
             </li>
           ))}
         </ol>

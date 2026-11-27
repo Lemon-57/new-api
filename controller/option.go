@@ -18,7 +18,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
@@ -96,7 +95,7 @@ func GetOptions(c *gin.Context) {
 			strings.HasSuffix(k, "secret") ||
 			strings.HasSuffix(k, "api_key") ||
 			strings.HasSuffix(k, "private_key")
-		if isSensitiveKey {
+		if isSensitiveKey || model.IsRequestPluginConfigOption(k) {
 			continue
 		}
 		options = append(options, &model.Option{
@@ -217,7 +216,7 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 		// The request plugin API validates each instance config.
-		if option.Key == request_plugin_setting.InstancesOption {
+		if model.IsRequestPluginConfigOption(option.Key) {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
 			return
 		}
