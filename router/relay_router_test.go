@@ -152,7 +152,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 				return
 			}
 			// The relay looks for a Gemini channel serving the model; there is none.
-			assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+			assert.Equal(t, http.StatusNotFound, recorder.Code)
 			assert.Contains(t, recorder.Body.String(), `"code":"model_not_found"`)
 		})
 	}
@@ -344,13 +344,13 @@ export function ingress(ctx, req) {
 				}{
 					{"moderation-priority-fixture", "content_policy_violation", 422},
 					{"guard-priority-fixture", service.PromptGuardBlocked, http.StatusForbidden},
-					{"ordinary routing fixture", "model_not_found", http.StatusServiceUnavailable},
+					{"ordinary routing fixture", "model_not_found", http.StatusNotFound},
 				} {
 					before := guardCalls.Load()
 					body := `{"model":"not-configured",` + fmt.Sprintf(fixture.field, check.text) + `}`
 					response := call(fixture.path, "sitecyberkey", body)
 					assert.Equal(t, check.status, response.Code, "%s: %s", fixture.path, response.Body.String())
-					if fixture.gemini && check.status != http.StatusServiceUnavailable {
+					if fixture.gemini && check.code != "model_not_found" {
 						assert.EqualValues(t, check.status, gjson.Get(response.Body.String(), "error.code").Int())
 						if check.code == service.PromptGuardBlocked {
 							assert.Equal(t, check.code, gjson.Get(response.Body.String(), "error.details.0.reason").Str)
@@ -438,21 +438,21 @@ export function ingress(ctx, req) {
 		assert.Equal(t, user.Quota, storedUser.Quota)
 		assert.Zero(t, storedUser.UsedQuota)
 	})
-	assert.Equal(t, http.StatusServiceUnavailable, call("/v1/responses", "separatetoken", unavailableModel).Code, "matching session signals on another token remain separate")
+	assert.Equal(t, http.StatusNotFound, call("/v1/responses", "separatetoken", unavailableModel).Code, "matching session signals on another token remain separate")
 	assert.NotEqual(t, http.StatusForbidden, call("/v1/moderations", "sitecyberkey", unavailableModel).Code, "the site gate does not cover the moderation API itself")
 	version, err = model.SaveModerationLogOnlyUsers(t.Context(), version, []int{user.Id})
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusServiceUnavailable, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "the site allowlist takes effect even while the audit switch is off")
+	assert.Equal(t, http.StatusNotFound, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "the site allowlist takes effect even while the audit switch is off")
 	version, err = model.SaveModerationLogOnlyUsers(t.Context(), version, []int{})
 	require.NoError(t, err)
 	version, err = model.SaveCyberSessionPolicy(t.Context(), version, model.CyberSessionPolicy{TTLSeconds: 20})
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusServiceUnavailable, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "disabling the site policy stops enforcing existing cache records")
+	assert.Equal(t, http.StatusNotFound, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "disabling the site policy stops enforcing existing cache records")
 	version, err = model.SaveCyberSessionPolicy(t.Context(), version, model.CyberSessionPolicy{Enabled: true, TTLSeconds: 20})
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusForbidden, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "toggling the site policy does not clear unexpired hits")
 	cache.FastForward(21 * time.Second)
-	assert.Equal(t, http.StatusServiceUnavailable, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "the actual site TTL releases the cached rejection")
+	assert.Equal(t, http.StatusNotFound, call("/v1/responses", "sitecyberkey", unavailableModel).Code, "the actual site TTL releases the cached rejection")
 	assert.EqualValues(t, 1, forwarded.Load())
 
 	t.Run("long continuations use the same admission gate in memory and on disk", func(t *testing.T) {

@@ -265,7 +265,7 @@ func RecordUpstreamCyberPolicy(c *gin.Context, info *relaycommon.RelayInfo, upst
 	if !siteConfigured && !request.SiteLogOnly() && sessionStoreConfigured {
 		var input service.ModerationCyberInput
 		read := false
-		for _, instance := range plan.scopedInstances(StageIngress, call.Group, call.Model, call.Bound, true) {
+		for _, instance := range plan.scopedInstances(StageIngress, call.Group, call.Model, call.channelType(), call.Bound, true) {
 			plugin := plan.plugins[instance.Plugin]
 			if !plan.usesCyberSessionBlocking(instance) || !slices.Contains(plugin.Meta.RequiredCapabilities, jsplugin.CapabilityModerationAudit) {
 				continue
@@ -290,7 +290,7 @@ func (plan *Plan) checkCyberSession(c *gin.Context, format types.RelayFormat, re
 	}
 	var input service.ModerationCyberInput
 	read := false
-	for _, instance := range plan.scopedInstances(StageIngress, request.Group, request.Model, bound, true) {
+	for _, instance := range plan.scopedInstances(StageIngress, request.Group, request.Model, 0, bound, true) {
 		if !plan.usesCyberSessionBlocking(instance) {
 			continue
 		}

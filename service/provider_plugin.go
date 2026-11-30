@@ -151,9 +151,16 @@ func sendPluginFetch(ctx context.Context, plugin *jsplugin.LoadedPlugin, client 
 		return jsplugin.FetchResponse{}, err
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, jsplugin.MaxFetchBodyBytes+1))
+	limit := request.ResponseBodyLimit()
+	if plugin.Meta.Key == "content-moderation" {
+		limit = min(limit, jsplugin.MaxModerationFetchResponseBytes)
+	}
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err == nil && plugin.Meta.Key == "content-moderation" && int64(len(responseBody)) > limit {
+		err = fmt.Errorf("moderation response exceeds %d bytes", limit)
+	}
 	if err != nil {
-		return jsplugin.FetchResponse{}, err
+		return jsplugin.FetchResponse{Body: responseBody}, err
 	}
 	headers := make(map[string]string, len(resp.Header))
 	for name, values := range resp.Header {

@@ -23,7 +23,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
-	"github.com/HugoSmits86/nativewebp"
+	"github.com/MoeForge/moego/webp"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -403,7 +403,7 @@ func TestFetchSendsAttachments(t *testing.T) {
 // canvas says, so a forged canvas would pass the pixel bound.
 func TestReencodeWebPCanvasMatchesFrame(t *testing.T) {
 	var encoded bytes.Buffer
-	require.NoError(t, nativewebp.Encode(&encoded, image.NewGray(image.Rect(0, 0, 64, 64)), nil))
+	require.NoError(t, webp.Encode(&encoded, image.NewGray(image.Rect(0, 0, 64, 64))))
 	require.Equal(t, "VP8L", string(encoded.Bytes()[12:16]))
 	withCanvas := func(width, height int) inlineMedia {
 		vp8x := []byte("VP8X\x0a\x00\x00\x00\x00\x00\x00\x00")

@@ -73,7 +73,7 @@ func (plan *Plan) taskModerationInstances(call Call) []*request_plugin_setting.I
 		return nil
 	}
 	siteGuardConfigured := model.ActiveSitePromptGuardActivation().Configured
-	return slices.DeleteFunc(plan.scope(StageIngress, call.Group, call.Model, call.Bound), func(instance *request_plugin_setting.Instance) bool {
+	return slices.DeleteFunc(plan.scope(StageIngress, call.Group, call.Model, call.channelType(), call.Bound), func(instance *request_plugin_setting.Instance) bool {
 		if instance.Plugin != moderationPluginKey {
 			return true
 		}

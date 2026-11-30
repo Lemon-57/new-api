@@ -3735,7 +3735,7 @@ func TestReplyOptionOffDryRun(t *testing.T) {
 	for key, raw := range map[string]string{
 		"request-redact":     `{}`,
 		"request-filter":     `{"rules": [{"pattern": "jane"}]}`,
-		"content-moderation": `{"url": "` + server.URL + `/v1/moderations"}`,
+		"content-moderation": `{"url": "` + server.URL + `/v1/moderations", "openAIAllowAnonymous": true}`,
 	} {
 		t.Run(key, func(t *testing.T) {
 			plugin, found := jsplugin.DefaultRegistry.Generation().Get(key)
