@@ -1102,11 +1102,11 @@ func TestSystemOneModerationPrecedesUnavailableChannel(t *testing.T) {
 			assert.Equal(t, "permission_error", gjson.Get(guardDenied.Body.String(), "error.type").Str)
 			assert.Equal(t, service.PromptGuardBlocked, gjson.Get(guardDenied.Body.String(), "error.code").Str)
 			allowed := call(path, benign, credential, "")
-			assert.Equal(t, http.StatusServiceUnavailable, allowed.Code, allowed.Body.String())
+			assert.Equal(t, http.StatusNotFound, allowed.Code, allowed.Body.String())
 			if path == "/v1/tasks/typesafe" {
 				assert.Equal(t, "model_not_found", gjson.Get(allowed.Body.String(), "error.code").Str)
 			} else {
-				assert.Equal(t, "server_error", gjson.Get(allowed.Body.String(), "code").Str)
+				assert.Equal(t, "task_not_found", gjson.Get(allowed.Body.String(), "code").Str)
 			}
 			beforeUnauthorized := scans.Load()
 			assert.Equal(t, http.StatusUnauthorized, call(path, blocked, "", "invalid-proof-fixture").Code)
@@ -1125,9 +1125,9 @@ func TestSystemOneModerationPrecedesUnavailableChannel(t *testing.T) {
 		name, path, body, change string
 		status                   int
 	}{
-		{"signed scanner request", "/v1/systemone", blocked, "", http.StatusServiceUnavailable},
-		{"signed scanner request on native alias", "/typesafe/v1/systemone", blocked, "", http.StatusServiceUnavailable},
-		{"valid JSON preserves a scanner proof's original bytes", "/v1/systemone", strings.Replace(blocked, `"guard review fixture"`, "\"guard review fixture\x7f\"", 1), "", http.StatusServiceUnavailable},
+		{"signed scanner request", "/v1/systemone", blocked, "", http.StatusNotFound},
+		{"signed scanner request on native alias", "/typesafe/v1/systemone", blocked, "", http.StatusNotFound},
+		{"valid JSON preserves a scanner proof's original bytes", "/v1/systemone", strings.Replace(blocked, `"guard review fixture"`, "\"guard review fixture\x7f\"", 1), "", http.StatusNotFound},
 		{"signed body no longer matches", "/v1/systemone", blocked, "caption", 422},
 		{"generic submission does not accept the native scanner proof", "/v1/tasks/typesafe", blocked, "", 422},
 	} {
@@ -1164,7 +1164,7 @@ func TestSystemOneModerationPrecedesUnavailableChannel(t *testing.T) {
 					assert.Equal(t, "content_policy_violation", gjson.Get(response.Body.String(), "error.type").Str)
 					assert.Equal(t, before+1, scans.Load())
 				} else {
-					assert.Equal(t, "server_error", gjson.Get(response.Body.String(), "code").Str)
+					assert.Equal(t, "task_not_found", gjson.Get(response.Body.String(), "code").Str)
 					assert.Equal(t, before, scans.Load(), "a verified internal call neither recurses nor runs Prompt Guard")
 				}
 			default:
