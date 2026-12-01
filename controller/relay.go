@@ -73,6 +73,9 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	requestId := c.GetString(common.RequestIdKey)
+	if c.Request != nil {
+		service.StripInboundGatewayControlHeaders(c.Request)
+	}
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
@@ -220,6 +223,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
+	recordedBare429Pools := make(map[string]struct{})
+	var lastAttemptError *types.NewAPIError
+	var lastAttemptChannel *model.Channel
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.StreamStatus = nil
@@ -228,8 +234,34 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
+			if lastAttemptError != nil && channelErr.GetErrorCode() == types.ErrorCodeGetChannelFailed {
+				lastChannelID := 0
+				if lastAttemptChannel != nil {
+					lastChannelID = lastAttemptChannel.Id
+				}
+				service.RequestPolicy(c).AddEvent(service.PolicyEvent{
+					ChannelID: lastChannelID,
+					Status:    lastAttemptError.StatusCode,
+					ErrorCode: string(lastAttemptError.GetErrorCode()),
+					Decision:  service.PolicyDecision{Action: "stop", Reason: "same_pool_exhausted", Source: "system"},
+					Health:    "unchanged",
+				})
+				newAPIError = lastAttemptError
+				break
+			}
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
+			break
+		}
+		resolvedChannel := service.ResolveChannelForExclusion(c, channel)
+		poolKey := service.EffectivePoolKeyForChannel(resolvedChannel)
+		if blocked, retryAfterSec := service.CheckUserPoolBare429Breaker(c.Request.Context(), relayInfo.UserId, resolvedChannel); blocked {
+			newAPIError = service.NewBare429BreakerError(retryAfterSec)
+			relayInfo.LastError = newAPIError
+			service.RecordPolicyFailure(c, channel.Id, newAPIError, service.PolicyDecision{
+				Action: "stop", Reason: "user_pool_bare_429_breaker", Source: "system",
+			})
+			service.RecordRelayErrorLog(c, channel.Id, newAPIError, relayInfo)
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
@@ -270,6 +302,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		finishReply()
 
 		if newAPIError == nil {
+			if poolKey != "" {
+				if _, recorded := recordedBare429Pools[poolKey]; !recorded {
+					recordedBare429Pools[poolKey] = struct{}{}
+					service.RecordUserPoolBare429Outcome(c.Request.Context(), relayInfo.UserId, resolvedChannel, false)
+				}
+			}
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			return
@@ -278,13 +316,36 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		requestplugin.RecordUpstreamCyberPolicy(c, relayInfo, newAPIError.StatusCode, newAPIError)
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
+		lastAttemptError = newAPIError
+		lastAttemptChannel = resolvedChannel
+
+		if poolKey != "" && newAPIError.RefusalOrigin() != service.RefusalOriginLocalGuard {
+			if _, recorded := recordedBare429Pools[poolKey]; !recorded {
+				recordedBare429Pools[poolKey] = struct{}{}
+				isUpstreamBare429 := newAPIError.RefusalOrigin() == service.RefusalOriginUpstreamBare429
+				service.RecordUserPoolBare429Outcome(c.Request.Context(), relayInfo.UserId, resolvedChannel, isUpstreamBare429)
+			}
+		}
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if decision.Action == "retry" {
+			helper.StopStreamKeepAlive(c)
+			if c.Writer != nil && c.Writer.Written() {
+				decision = service.PolicyDecision{Action: "stop", Reason: "response_already_committed", Source: "system"}
+			}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
 		if decision.Action != "retry" {
 			break
+		}
+		if resolvedChannel != nil && !resolvedChannel.ChannelInfo.IsMultiKey {
+			excludedIDs, conflictWarn := model.SamePoolChannelIDs(resolvedChannel)
+			if conflictWarn != "" {
+				logger.LogWarn(c, "%s", conflictWarn)
+			}
+			service.AppendExcludedChannelIDs(c, excludedIDs)
 		}
 	}
 
@@ -332,6 +393,20 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		return
+	}
+	if format == types.RelayFormatGemini {
+		statusText := string(apiError.GetErrorCode())
+		if statusText == "" {
+			statusText = http.StatusText(apiError.StatusCode)
+		}
+		_ = helper.ObjectData(c, gin.H{
+			"error": gin.H{
+				"code":    apiError.StatusCode,
+				"message": apiError.MaskSensitiveError(upstreamURLs...),
+				"status":  statusText,
+			},
+		})
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})

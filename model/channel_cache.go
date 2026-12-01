@@ -154,6 +154,14 @@ func GetRandomSatisfiedChannel(
 		return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
 	}
 
+	hasExcludeFilter := false
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterExcludeChannelIDs && len(filter.ExcludedChannelIDs) > 0 {
+			hasExcludeFilter = true
+			break
+		}
+	}
+
 	uniquePriorities := make(map[int]bool)
 	for _, channelId := range channels {
 		if channel, ok := channelsIDM[channelId]; ok {
@@ -168,10 +176,15 @@ func GetRandomSatisfiedChannel(
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
 
-	if retry >= len(uniquePriorities) {
-		retry = len(uniquePriorities) - 1
+	priorityIndex := retry
+	if hasExcludeFilter {
+		priorityIndex = 0
+	} else if priorityIndex >= len(uniquePriorities) {
+		priorityIndex = len(uniquePriorities) - 1
+	} else if priorityIndex < 0 {
+		priorityIndex = 0
 	}
-	targetPriority := int64(sortedUniquePriorities[retry])
+	targetPriority := int64(sortedUniquePriorities[priorityIndex])
 
 	// get the priority for the given retry number
 	var sumWeight = 0

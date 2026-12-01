@@ -46,6 +46,44 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 	GetChannelConstraints(c).AddFilter(filter)
 }
 
+func AppendExcludedChannelIDs(c *gin.Context, ids map[int]struct{}) {
+	if c == nil || len(ids) == 0 {
+		return
+	}
+	constraints := GetChannelConstraints(c)
+	for i := range constraints.Filters {
+		if constraints.Filters[i].Kind == dto.FilterExcludeChannelIDs {
+			if constraints.Filters[i].ExcludedChannelIDs == nil {
+				constraints.Filters[i].ExcludedChannelIDs = make(map[int]struct{}, len(ids))
+			}
+			for id := range ids {
+				constraints.Filters[i].ExcludedChannelIDs[id] = struct{}{}
+			}
+			return
+		}
+	}
+	copied := make(map[int]struct{}, len(ids))
+	for id := range ids {
+		copied[id] = struct{}{}
+	}
+	constraints.AddFilter(dto.ChannelFilter{
+		Kind:               dto.FilterExcludeChannelIDs,
+		ExcludedChannelIDs: copied,
+	})
+}
+
+func ResolveChannelForExclusion(c *gin.Context, ch *model.Channel) *model.Channel {
+	if ch == nil {
+		return nil
+	}
+	if ch.Id > 0 {
+		if cached, err := model.CacheGetChannel(ch.Id); err == nil && cached != nil {
+			return cached
+		}
+	}
+	return ch
+}
+
 type RetryParam struct {
 	Ctx          *gin.Context
 	TokenGroup   string

@@ -152,10 +152,22 @@ func GetChannel(
 			}
 		}
 		sort.Slice(priorities, func(i, j int) bool { return priorities[i] > priorities[j] })
-		if retry >= len(priorities) {
-			retry = len(priorities) - 1
+		hasExcludeFilter := false
+		for _, filter := range filters {
+			if filter.Kind == dto.FilterExcludeChannelIDs && len(filter.ExcludedChannelIDs) > 0 {
+				hasExcludeFilter = true
+				break
+			}
 		}
-		targetPriority := priorities[retry]
+		priorityIndex := retry
+		if hasExcludeFilter {
+			priorityIndex = 0
+		} else if priorityIndex >= len(priorities) {
+			priorityIndex = len(priorities) - 1
+		} else if priorityIndex < 0 {
+			priorityIndex = 0
+		}
+		targetPriority := priorities[priorityIndex]
 		abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
 			return ability.Priority == nil && targetPriority == 0 || ability.Priority != nil && *ability.Priority == targetPriority
 		})

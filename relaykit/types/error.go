@@ -95,6 +95,8 @@ type NewAPIError struct {
 	Err               error
 	RelayError        any
 	skipRetry         bool
+	refusalOrigin     string
+	suppressHealth    bool
 	recordErrorLog    *bool
 	errorType         ErrorType
 	errorCode         ErrorCode
@@ -418,6 +420,38 @@ func ErrOptionWithSkipRetry() NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		e.skipRetry = true
 	}
+}
+
+func (e *NewAPIError) SetSkipRetry(skip bool) {
+	if e == nil {
+		return
+	}
+	e.skipRetry = skip
+}
+
+func (e *NewAPIError) RefusalOrigin() string {
+	if e == nil {
+		return ""
+	}
+	return e.refusalOrigin
+}
+
+func (e *NewAPIError) SetRefusalOrigin(origin string) {
+	if e == nil {
+		return
+	}
+	e.refusalOrigin = origin
+}
+
+func (e *NewAPIError) SuppressesHealthPenalty() bool {
+	return e != nil && e.suppressHealth
+}
+
+func (e *NewAPIError) SetSuppressHealthPenalty(suppress bool) {
+	if e == nil {
+		return
+	}
+	e.suppressHealth = suppress
 }
 
 func ErrOptionWithNoRecordErrorLog() NewAPIErrorOptions {

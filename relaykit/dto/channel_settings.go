@@ -39,6 +39,10 @@ type ChannelSettings struct {
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
+	PoolID                       string `json:"pool_id,omitempty"`
+	TrustedGatewayControl        bool   `json:"trusted_gateway_control,omitempty"`
+	SendTenantHeader             bool   `json:"send_tenant_header,omitempty"`
+	Bare429CircuitBreakerEnabled bool   `json:"bare_429_circuit_breaker_enabled,omitempty"`
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,

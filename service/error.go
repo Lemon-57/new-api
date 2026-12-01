@@ -92,6 +92,28 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 	CloseResponseBodyGracefully(resp)
+	return relayErrorFromResponse(ctx, resp, responseBody, showBodyWhenFail, false)
+}
+
+func RelayErrorHandlerForChannel(ctx context.Context, resp *http.Response, showBodyWhenFail bool, trustedGatewayControl bool) (newApiErr *types.NewAPIError) {
+	if resp == nil {
+		return types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError)
+	}
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+		ApplyTrustedGatewayControlHeaders(ctx, resp, newApiErr, trustedGatewayControl)
+		return newApiErr
+	}
+	CloseResponseBodyGracefully(resp)
+	return relayErrorFromResponse(ctx, resp, responseBody, showBodyWhenFail, trustedGatewayControl)
+}
+
+func relayErrorFromResponse(ctx context.Context, resp *http.Response, responseBody []byte, showBodyWhenFail bool, trustedGatewayControl bool) (newApiErr *types.NewAPIError) {
+	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	defer func() {
+		ApplyTrustedGatewayControlHeaders(ctx, resp, newApiErr, trustedGatewayControl)
+	}()
 	if cyberPolicy := ParseUpstreamCyberPolicy(responseBody, resp.StatusCode); cyberPolicy != nil {
 		return cyberPolicy
 	}
@@ -105,7 +127,7 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return fmt.Errorf("bad response status code %d, message: %s, body: %s", resp.StatusCode, message, responseBodyText)
 	}
 
-	err = common.Unmarshal(responseBody, &errResponse)
+	err := common.Unmarshal(responseBody, &errResponse)
 	if err != nil {
 		if showBodyWhenFail {
 			newApiErr.Err = buildErrWithBody("")

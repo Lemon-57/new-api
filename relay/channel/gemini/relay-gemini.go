@@ -319,11 +319,22 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var inlineOutput geminiInlineOutput
 	var hasBillableUsageMetadata bool
 	var streamErr error
+	var upstreamStreamErr *types.NewAPIError
+	var sawDeliverableOutput bool
+	var sawPromptBlocked bool
+	var sawTerminalFinishReason bool
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
 	var grounding geminiGroundingCounter
 	responseText := strings.Builder{}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+		if errObj := ojson.Get(data, "error"); errObj.Exists() && errObj.IsObject() {
+			upstreamStreamErr = parseGeminiStreamError(errObj.Raw, c, info)
+			info.StreamStatus.MarkFailed(string(upstreamStreamErr.GetErrorCode()), string(upstreamStreamErr.GetErrorType()), upstreamStreamErr.StatusCode)
+			sr.Stop(upstreamStreamErr.Err)
+			return
+		}
+
 		var geminiResponse dto.GeminiChatResponse
 		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
@@ -332,8 +343,12 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 
 		if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
+			sawPromptBlocked = true
 			info.PerformanceBusinessRejection = true
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
+		}
+		if geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil && strings.TrimSpace(*geminiResponse.PromptFeedback.BlockReason) != "" {
+			sawPromptBlocked = true
 		}
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
 		for _, candidate := range geminiResponse.Candidates {
@@ -344,7 +359,11 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
 				info.PerformanceBusinessRejection = true
 			}
+			sawTerminalFinishReason = true
 			info.StreamStatus.MarkCompleted()
+		}
+		if geminiResponseHasDeliverableOutput(&geminiResponse) {
+			sawDeliverableOutput = true
 		}
 
 		// Commit on every frame so a client abort keeps the queries seen so far.
@@ -393,11 +412,88 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if streamErr != nil {
 		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	if upstreamStreamErr != nil {
+		if sawDeliverableOutput {
+			if c != nil && c.Writer != nil && c.Writer.Written() && info != nil && info.RelayFormat == types.RelayFormatGemini {
+				statusText := string(upstreamStreamErr.GetErrorCode())
+				if statusText == "" {
+					statusText = http.StatusText(upstreamStreamErr.StatusCode)
+				}
+				_ = helper.ObjectData(c, map[string]any{
+					"error": map[string]any{
+						"code":    upstreamStreamErr.StatusCode,
+						"message": upstreamStreamErr.MaskSensitiveError(common.UpstreamAddresses(c)...),
+						"status":  statusText,
+					},
+				})
+			}
+			return usage, nil
+		}
+		return usage, upstreamStreamErr
+	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
 		logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
 	}
+	if !sawDeliverableOutput && !sawPromptBlocked && !sawTerminalFinishReason && !isGeminiDownstreamStop(c, info) {
+		if info != nil && info.RelayFormat == types.RelayFormatGemini {
+		emptyErr := types.NewOpenAIError(
+			errors.New("empty abnormal response stream from Gemini API"),
+			types.ErrorCodeEmptyResponse,
+			http.StatusBadGateway,
+		)
+		info.StreamStatus.MarkFailed(string(emptyErr.GetErrorCode()), string(emptyErr.GetErrorType()), emptyErr.StatusCode)
+		return usage, emptyErr
+		}
+	}
 
 	return usage, nil
+}
+
+func geminiResponseHasDeliverableOutput(response *dto.GeminiChatResponse) bool {
+	if response == nil {
+		return false
+	}
+	for _, candidate := range response.Candidates {
+		for _, part := range candidate.Content.Parts {
+			if part.Text != "" {
+				return true
+			}
+			if part.FunctionCall != nil {
+				return true
+			}
+			if part.InlineData != nil && strings.TrimSpace(part.InlineData.Data) != "" {
+				return true
+			}
+			if part.FileData != nil && strings.TrimSpace(part.FileData.FileUri) != "" {
+				return true
+			}
+			if part.ExecutableCode != nil || part.CodeExecutionResult != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseGeminiStreamError(rawError string, c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	code := int(ojson.Get(rawError, "code").Int())
+	if code < 400 || code > 599 {
+		code = http.StatusBadGateway
+	}
+	message := strings.TrimSpace(ojson.Get(rawError, "message").Str)
+	if message == "" {
+		message = "upstream Gemini stream returned an error frame"
+	}
+	statusText := strings.TrimSpace(ojson.Get(rawError, "status").Str)
+	openAIErr := types.OpenAIError{
+		Message: message,
+		Type:    "upstream_error",
+		Code:    statusText,
+	}
+	if openAIErr.Code == "" {
+		openAIErr.Code = string(types.ErrorCodeBadResponse)
+	}
+	return types.WithOpenAIError(openAIErr, code)
 }
 
 func isGeminiDownstreamStop(c *gin.Context, info *relaycommon.RelayInfo) bool {

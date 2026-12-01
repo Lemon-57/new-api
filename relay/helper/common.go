@@ -31,6 +31,12 @@ func (writer *streamKeepAliveWriter) stop() {
 	<-writer.done
 }
 
+func StopStreamKeepAlive(c *gin.Context) {
+	if writer := keepAliveWriter(c); writer != nil {
+		writer.stop()
+	}
+}
+
 func (writer *streamKeepAliveWriter) Unwrap() http.ResponseWriter {
 	return writer.ResponseWriter
 }

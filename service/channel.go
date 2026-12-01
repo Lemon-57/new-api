@@ -69,6 +69,9 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	if err.SuppressesHealthPenalty() {
+		return false
+	}
 	// Channel key and config errors fail for every request, so they disable.
 	// Errors new-api raised itself never do: the request may not have reached
 	// the upstream, and their message can carry client input that would
