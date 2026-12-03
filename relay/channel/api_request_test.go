@@ -153,6 +153,41 @@ func TestProcessHeaderOverride_PassthroughSkipsAcceptEncoding(t *testing.T) {
 	require.False(t, hasAcceptEncoding)
 }
 
+func TestProcessHeaderOverride_PassthroughSkipsInternalGatewayPrefixes(t *testing.T) {
+	t.Parallel()
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	ctx.Request.Header.Set("X-Sub2API-Billing-Route", "apilax")
+	ctx.Request.Header.Set("X-Sub2API-Billing-Proof", "sig-deadbeef")
+	ctx.Request.Header.Set("X-CPR-Internal", "1")
+	ctx.Request.Header.Set("X-NewAPI-Debug", "1")
+	ctx.Request.Header.Set("X-Codex-Turn-State", "turn-ok")
+
+	info := &relaycommon.RelayInfo{
+		IsChannelTest: false,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			HeadersOverride: map[string]any{
+				"*": true,
+			},
+		},
+	}
+
+	headers, err := processHeaderOverride(info, ctx)
+	require.NoError(t, err)
+	require.Equal(t, "turn-ok", headers["x-codex-turn-state"])
+	_, hasRoute := headers["x-sub2api-billing-route"]
+	_, hasProof := headers["x-sub2api-billing-proof"]
+	_, hasCpr := headers["x-cpr-internal"]
+	_, hasNewapi := headers["x-newapi-debug"]
+	require.False(t, hasRoute)
+	require.False(t, hasProof)
+	require.False(t, hasCpr)
+	require.False(t, hasNewapi)
+}
+
 func TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders(t *testing.T) {
 	t.Parallel()
 

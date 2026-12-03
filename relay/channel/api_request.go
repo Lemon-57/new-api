@@ -153,6 +153,9 @@ func shouldSkipPassthroughHeader(name string) bool {
 	if _, ok := passthroughSkipHeaderNamesLower[lower]; ok {
 		return true
 	}
+	if strings.HasPrefix(lower, "x-sub2api-") || strings.HasPrefix(lower, "x-cpr-") || strings.HasPrefix(lower, "x-newapi-") {
+		return true
+	}
 	return false
 }
 
